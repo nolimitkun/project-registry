@@ -58,6 +58,10 @@ class GateIn(BaseModel):
     comment: str | None = None
 
 
+class ReleaseIn(BaseModel):
+    comment: str | None = None
+
+
 class PreviewIn(ChangeIn):
     collection: str                      # projects, agents, settings, ...
     object_id: str
@@ -183,7 +187,37 @@ class Registry:
             run["decisions"] = list(c.execute(
                 """select gate, decision, approver, comment, decided_at, applied_at, applied
                    from onboarding_gate where workflow = %s order by id""", (run["workflow"],)))
+            ch = c.execute("select state from change_request where id = %s",
+                           (run["catalog_change_id"],)).fetchone() if (run.get("catalog_change_id") or 0) > 0 else None
+            run["catalog_change_state"] = ch["state"] if ch else None
         return run
+
+    def refile_release(self, user: User, oid: str, comment: str | None) -> dict:
+        """Asks for a run's release to be filed again, once the catalog change it filed was
+        withdrawn or failed, or was refused when filing: the publisher files it anew on its
+        next round, with the approvals the policy asks for now. Never on its own, so a
+        release withdrawn on purpose stays withdrawn. Its requester or the platform team."""
+        with self.db.tx() as c:
+            run = c.execute("select * from onboarding_run where id = %s for update", (oid,)).fetchone()
+            if not run:
+                raise HTTPException(404, f"onboarding {oid} has no run")
+            if user.name != run["requester"] and ROLE_GROUPS["platform"] not in user.groups:
+                raise HTTPException(403, "only its requester or the platform team may file a release again")
+            cid = run.get("catalog_change_id")
+            if cid is None or cid == 0:
+                raise HTTPException(409, "the run has filed no release" if cid is None
+                                    else "the catalog points at this release already")
+            if cid > 0:
+                ch = c.execute("select state from change_request where id = %s", (cid,)).fetchone()
+                if ch and ch["state"] not in ("withdrawn", "failed"):
+                    raise HTTPException(409, f"its catalog change {cid} is {ch['state']}: only a withdrawn or "
+                                             "failed one is filed again")
+            c.execute("update onboarding_run set catalog_change_id = null, catalog_error = null, updated_at = now() "
+                      "where id = %s", (oid,))
+            dbm.audit(c, user.name, "refile_release", f"onboarding/{oid}", {"catalog_change_id": cid},
+                      {"comment": comment})
+            wakeup.notify(c)
+        return {"onboarding": oid, "previous_change": cid, "state": "to be filed"}
 
     def decide_gate(self, user: User, oid: str, gate: str, decision: str, comment: str | None) -> dict:
         if decision not in ("approve", "reject"):
@@ -858,6 +892,10 @@ def create_app(reg: Registry) -> FastAPI:
     @app.get("/onboarding/{oid}/run")
     def onboarding_run(oid: str, user: User = Depends(current_user)):
         return reg.run_of(oid)
+
+    @app.post("/onboarding/{oid}/release")
+    def onboarding_release(oid: str, body: ReleaseIn | None = None, user: User = Depends(current_user)):
+        return reg.refile_release(user, oid, body.comment if body else None)
 
     @app.post("/onboarding/{oid}/gates/{gate}")
     def onboarding_gate(oid: str, gate: str, body: GateIn, user: User = Depends(current_user)):

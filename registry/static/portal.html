@@ -908,11 +908,26 @@ async function viewOnboarding() {
       el("button", { class: "action primary", onclick: decide("approve") }, "Approve"),
       el("button", { class: "action", onclick: decide("reject") }, "Reject"), out);
   };
+  // A successful run's release: its catalog change, and a way to file it again once that was withdrawn or failed.
+  const releaseRow = (id, run) => {
+    const cid = run.catalog_change_id;
+    if (cid === null || cid === undefined) return "";
+    if (cid === 0) return el("div", { class: "muted" }, "release: the catalog points at it already");
+    const out = el("span");
+    const refile = async () => {
+      try { await api("POST", `/onboarding/${encodeURIComponent(id)}/release`, {}); route(); }
+      catch (e) { out.replaceChildren(el("span", { class: "error" }, e.message)); }
+    };
+    const again = cid < 0 || ["withdrawn", "failed"].includes(run.catalog_change_state);
+    return el("div", {}, "release: ", cid > 0 ? [el("a", { href: `#/changes/${cid}` }, `change #${cid}`), " ", el("span", { class: "chip" }, run.catalog_change_state || "?")]
+      : el("span", { class: "error" }, `refused: ${run.catalog_error || ""}`),
+      again ? [" ", el("button", { class: "action", onclick: refile }, "File it again"), out] : "");
+  };
   const rows = Object.entries(reqs).map(([id, spec]) => {
     const run = runs[id], p = spec.parameters || {};
     return el("tr", {},
       el("td", {}, el("strong", {}, id)), el("td", {}, el("code", {}, p["hf-repo"] || ""), " ", el("code", { title: p["hf-revision"] }, (p["hf-revision"] || "").slice(0, 10))),
-      el("td", {}, run ? [el("code", {}, run.workflow), " ", el("span", { class: "chip" }, run.phase), run.message ? el("div", { class: "muted" }, run.message) : ""] : muted("waiting for approval")),
+      el("td", {}, run ? [el("code", {}, run.workflow), " ", el("span", { class: "chip" }, run.phase), run.message ? el("div", { class: "muted" }, run.message) : "", releaseRow(id, run)] : muted("waiting for approval")),
       el("td", {}, run ? Object.entries(run.gates || {}).map(([g, s]) => gateRow(id, g, s)) : ""),
       el("td", {}, proposal("onboarding", id, "delete", () => ({}), "Withdraw")));
   });

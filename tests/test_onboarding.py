@@ -152,6 +152,35 @@ def test_a_request_runs_the_pipeline_and_its_gates_are_decided_in_the_registry(w
     assert filed == [("dev", "create", "qwen-small", False)]
     assert reg.run_of("qwen-small")["catalog_change_id"] == 99
 
+    # filing it again: only once the change it filed is withdrawn or failed, and by its
+    # requester or the platform team; the publisher then files it anew, once
+    real = []
+
+    def file_real(run, op, model, spec):
+        ch = reg.submit(User(run["requester"], {"platform-admins"}), "model", model, op, api.ChangeIn(spec=spec))
+        real.append(ch["id"])
+        return ch["id"]
+    roles["value"] = ["platform", "security"]                          # what a new model needs
+    with db.tx() as c:
+        c.execute("update onboarding_run set catalog_change_id = null where id = 'qwen-small'")
+    onboarding.step(db, kube, file_real)
+    run = reg.run_of("qwen-small")
+    assert run["catalog_change_id"] == real[0] and run["catalog_change_state"] == "pending_approval"
+    with pytest.raises(HTTPException) as e:
+        reg.refile_release(DEV, "qwen-small", None)
+    assert e.value.status_code == 409                                  # still open
+    reg.withdraw(ALICE, real[0], "needs approvers nobody has")
+    with pytest.raises(HTTPException) as e:
+        reg.refile_release(User("eve", set()), "qwen-small", None)
+    assert e.value.status_code == 403                                  # not the requester's, nor the platform team's
+    assert reg.refile_release(DEV, "qwen-small", "again")["previous_change"] == real[0]
+    onboarding.step(db, kube, file_real)
+    onboarding.step(db, kube, file_real)
+    assert len(real) == 2 and reg.run_of("qwen-small")["catalog_change_id"] == real[1]
+    reg.withdraw(ALICE, real[1], None)                                 # withdrawn: stays so until asked again
+    onboarding.step(db, kube, file_real)
+    assert len(real) == 2
+
     # withdrawing the request stops its run
     roles["value"] = ["platform"]
     d = reg.submit(ALICE, "onboarding", "qwen-small", "delete", api.ChangeIn())

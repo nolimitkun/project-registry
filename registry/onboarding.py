@@ -272,25 +272,47 @@ def step(db, kube: Kube, file_catalog=None) -> int:
                 c.execute("update onboarding_run set phase = %s, message = %s, gates = %s, updated_at = now() "
                           "where id = %s", (st["phase"], st["message"], Jsonb(st["gates"]), oid))
         cc = catalog_change(wf) if wf and st["phase"] == "Succeeded" else None
-        if cc and file_catalog and run.get("catalog_change_id") is None:
+        if cc:                                          # kept: the workflow may be gone by a refiling
             with db.tx() as c:
-                row = c.execute("select spec from resource where kind = 'model' and id = %s", (cc["catalog"],)).fetchone()
-            todo = catalog_spec(cc, row["spec"] if row else None)
-            try:
-                cid = file_catalog(run, todo[0], cc["catalog"], todo[1]) if todo else 0
-            except Exception as e:                       # the registry refused it (an HTTPException)
-                code = getattr(e, "status_code", None)
-                if code == 409:                          # another change of that model is open: next round
-                    continue
-                if code is None:
-                    raise
-                with db.tx() as c:                       # refused for good: say why, don't retry
-                    c.execute("update onboarding_run set catalog_change_id = -1, catalog_error = %s where id = %s",
-                              (str(getattr(e, "detail", e))[:2000], oid))
-                continue
-            with db.tx() as c:
-                c.execute("update onboarding_run set catalog_change_id = %s where id = %s", (cid, oid))
-            log.info("onboarding %s: release %s for catalog %s: %s", oid, cc["deployment"], cc["catalog"],
-                     f"change {cid}" if cid else "the catalog points at it already")
-            done += 1
+                c.execute("update onboarding_run set release = %s where id = %s", (Jsonb(cc), oid))
+    if file_catalog:
+        with db.tx() as c:                              # a release to file: a run's first, or one asked for again
+            todo = list(c.execute("select * from onboarding_run where phase = 'Succeeded' and catalog_change_id is null"))
+        for run in todo:
+            done += file_release(db, kube, run, file_catalog)
     return done
+
+
+def file_release(db, kube, run: dict, file_catalog) -> int:
+    """Files a successful run's release as a catalog change (catalog_spec), once: records the
+    change's id (0: the catalog points at it already; -1: refused, catalog_error says why).
+    Another change of that model open: next round."""
+    oid, cc = run["id"], run.get("release")
+    if cc is None:                                      # a run from before release was kept
+        wf = kube.get(run["workflow"])
+        cc = catalog_change(wf) if wf else None
+        if cc is None:
+            with db.tx() as c:
+                c.execute("update onboarding_run set catalog_change_id = -1, catalog_error = %s where id = %s",
+                          ("no release: the run has no catalog-change output, or its workflow is gone", oid))
+            return 0
+    with db.tx() as c:
+        row = c.execute("select spec from resource where kind = 'model' and id = %s", (cc["catalog"],)).fetchone()
+    todo = catalog_spec(cc, row["spec"] if row else None)
+    try:
+        cid = file_catalog(run, todo[0], cc["catalog"], todo[1]) if todo else 0
+    except Exception as e:                              # the registry refused it (an HTTPException)
+        code = getattr(e, "status_code", None)
+        if code == 409:                                 # another change of that model is open: next round
+            return 0
+        if code is None:
+            raise
+        with db.tx() as c:                              # refused for good: say why, don't retry
+            c.execute("update onboarding_run set catalog_change_id = -1, catalog_error = %s, release = %s "
+                      "where id = %s", (str(getattr(e, "detail", e))[:2000], Jsonb(cc), oid))
+        return 1
+    with db.tx() as c:
+        c.execute("update onboarding_run set catalog_change_id = %s, release = %s where id = %s", (cid, Jsonb(cc), oid))
+    log.info("onboarding %s: release %s for catalog %s: %s", oid, cc["deployment"], cc["catalog"],
+             f"change {cid}" if cid else "the catalog points at it already")
+    return 1

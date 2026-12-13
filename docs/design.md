@@ -548,7 +548,12 @@ mends a hand edit), a row in the publisher's health, and a portal tab.
   catalog has, or a new KServe on-prem model at price 0 with `auto: false`, so whether
   `auto` may pick it stays a decision of its own. A new model at price 0 needs no cost
   owner (it can't raise any project's spend), so the release needs the platform team
-  and security, whoever asked; a price set later is the cost owners' to decide. A restore from a snapshot brings
+  and security, whoever asked; a price set later is the cost owners' to decide. A
+  release whose catalog change was withdrawn or failed stays so until its requester or
+  the platform team asks for it again (`POST /onboarding/{id}/release`, "File it
+  again" in the portal); the publisher then files it anew, with the approvals the
+  policy asks for then. The run keeps its release, so this works after Argo has
+  cleaned up the workflow. A restore from a snapshot brings
   the requests back but no runs: nothing is submitted again.
 
 ### Project resources
