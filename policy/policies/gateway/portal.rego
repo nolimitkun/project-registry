@@ -182,10 +182,19 @@ triggers contains "catalog.route_changed" if {
 	object.remove(before, ["price", "auto"]) != object.remove(after, ["price", "auto"])
 }
 
+# A price set or changed. Not a new model at price 0 (a release of the onboarding
+# pipeline): it can't raise any project's spend, and setting a price later is a change
+# of its own that the cost owners decide.
 triggers contains "model.price_changed" if {
 	change.kind == "model"
 	change.op != "delete"
 	object.get(before, "price", null) != after.price
+	not free_new_model
+}
+
+free_new_model if {
+	change.op == "create"
+	every v in after.price { v == 0 }
 }
 
 # A tool less risky than before (or a new one other than irreversible).
