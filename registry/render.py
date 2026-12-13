@@ -78,7 +78,7 @@ def kagent_wiring_from_env(env) -> "KagentWiring | None":
 def write_catalog(work: Path, records: dict) -> None:
     """The catalog records, as the files gen-catalog.py reads: catalog/models.yaml (the
     settings' servingNamespaces and tasks, the models, the Google APIs) and catalog/tools.yaml
-    (the settings' MCP targets, the tools)."""
+    (the settings' MCP targets and the MCP servers listed in agentregistry, the tools)."""
     settings = (records.get("catalog") or {}).get("settings") or {}
     (work / "catalog").mkdir(exist_ok=True)
     (work / "catalog" / "models.yaml").write_text(yaml.safe_dump({
@@ -88,6 +88,7 @@ def write_catalog(work: Path, records: dict) -> None:
         "googleApis": records.get("google_api") or {}}, sort_keys=False))
     (work / "catalog" / "tools.yaml").write_text(yaml.safe_dump({
         "targets": settings.get("targets") or [],
+        "mcpServers": settings.get("mcpServers") or {},
         "tools": records.get("tool") or {}}, sort_keys=False))
 
 

@@ -183,6 +183,7 @@ def validate_tools(tools_doc):
     targets = (tools_doc or {}).get("targets") or []
     if not targets:
         return [f"{TOOLS.relative_to(ROOT)}: needs targets, the gateway's MCP target names"], {}
+    errors += validate_mcp_servers((tools_doc or {}).get("mcpServers"))
     for name, t in tools.items():
         where = f"{TOOLS.relative_to(ROOT)}: {name}"
         if not any(name.startswith(f"{target}_") for target in targets):
@@ -198,6 +199,32 @@ def validate_tools(tools_doc):
         if fp is not None and not (isinstance(fp, str) and re.fullmatch(r"[0-9a-f]{16}", fp)):
             errors.append(f"{where}: fingerprint must be 16 hex digits in quotes")
     return errors, {name: t.get("risk") for name, t in tools.items()}
+
+
+# The MCP servers listed in agentregistry (gen-projects.py renders them): what a
+# client can discover there. Each URL is the gateway's, so OPA decides every call.
+MCP_SERVER_FIELDS = {"title", "description", "url"}
+URL_RE = re.compile(r"^https?://[^\s/]+(/\S*)?$")
+
+
+def validate_mcp_servers(servers):
+    if servers is None:
+        return []
+    where = f"{TOOLS.relative_to(ROOT)}: mcpServers"
+    if not isinstance(servers, dict):
+        return [f"{where}: must be a mapping of server names"]
+    errors = []
+    for name, s in servers.items():
+        if not isinstance(name, str) or not DNS_LABEL_RE.match(name):
+            errors.append(f"{where}: {name!r} must be a DNS label")
+        if not isinstance(s, dict) or set(s) != MCP_SERVER_FIELDS:
+            errors.append(f"{where}.{name}: needs exactly {sorted(MCP_SERVER_FIELDS)}")
+            continue
+        if not all(isinstance(s[k], str) and s[k].strip() for k in MCP_SERVER_FIELDS):
+            errors.append(f"{where}.{name}: title, description and url must be non-empty strings")
+        elif not URL_RE.match(s["url"]):
+            errors.append(f"{where}.{name}: url must be an http(s) URL")
+    return errors
 
 
 def render(catalog, tool_risks):

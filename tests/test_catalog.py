@@ -39,3 +39,20 @@ def test_bad_grpc_services_are_refused():
         "googleApis.s.grpcServices: must be a non-empty list of distinct gRPC service names"]
     assert errors({"s": {**SPEECH, "http1Only": True}}) == [
         "googleApis.s.grpcServices: gRPC needs HTTP/2, so not with http1Only"]
+
+
+TOOLS = {"targets": ["grafana"], "tools": {"grafana_x": {"risk": "read"}}}
+SERVER = {"title": "Platform tools", "description": "d", "url": "http://gw.svc/mcp"}
+
+
+def test_mcp_servers_are_optional_and_checked():
+    assert gc.validate_tools(TOOLS)[0] == []
+    assert gc.validate_tools({**TOOLS, "mcpServers": {"platform-tools": SERVER}})[0] == []
+    assert gc.validate_tools({**TOOLS, "mcpServers": {"Bad_Name": SERVER}})[0] == [
+        "catalog/tools.yaml: mcpServers: 'Bad_Name' must be a DNS label"]
+    assert gc.validate_tools({**TOOLS, "mcpServers": {"p": {"title": "t", "url": "http://x"}}})[0] == [
+        "catalog/tools.yaml: mcpServers.p: needs exactly ['description', 'title', 'url']"]
+    assert gc.validate_tools({**TOOLS, "mcpServers": {"p": {**SERVER, "url": "ftp://x"}}})[0] == [
+        "catalog/tools.yaml: mcpServers.p: url must be an http(s) URL"]
+    assert gc.validate_tools({**TOOLS, "mcpServers": ["p"]})[0] == [
+        "catalog/tools.yaml: mcpServers: must be a mapping of server names"]

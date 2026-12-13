@@ -80,6 +80,11 @@ agent:
       name: promql-agent
 catalog:
   settings:
+    mcpServers:
+      platform-tools:
+        title: Platform tools
+        description: The gateway's merged MCP targets.
+        url: http://agentgateway-proxy.mini-platform.svc.cluster.local/mcp
     servingNamespaces:
     - model-hprd
     - model-prod

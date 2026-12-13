@@ -94,6 +94,7 @@ def write_catalog(work: Path, records: dict) -> None:
         "googleApis": records.get("google_api") or {}}, sort_keys=False))
     (work / "catalog" / "tools.yaml").write_text(yaml.safe_dump({
         "targets": settings.get("targets") or [],
+        "mcpServers": settings.get("mcpServers") or {},
         "tools": records.get("tool") or {}}, sort_keys=False))
 
 

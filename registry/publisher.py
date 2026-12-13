@@ -229,8 +229,9 @@ class Publisher:
     AGENTREGISTRY_FILES = ("generated/agentregistry-agents.yaml",)
 
     def sync_agentregistry(self, url: str | None) -> int | None:
-        """Applies the registered agents to agentregistry's catalog (/v0/apply: idempotent,
-        deletes nothing), as gen-projects.py renders them from the active records. The
+        """Applies the catalog's listed MCP servers and the registered agents to agentregistry
+        (/v0/apply: idempotent, deletes nothing), as gen-projects.py renders them from the
+        active records. The
         records live only here, so the registry keeps agentregistry current: after a
         publish, and every hour. Returns the number of entries applied."""
         if not url:
@@ -259,7 +260,7 @@ class Publisher:
         if '"status":"failed"' in r.text.replace(" ", ""):
             raise RuntimeError(f"agentregistry refused an entry: {r.text[-500:]}")
         n = r.text.count('"status"')
-        log.info("agentregistry: applied %s agent entries", n)
+        log.info("agentregistry: applied %s entries", n)
         return n
 
     def resign_if_needed(self) -> str | None:
