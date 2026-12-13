@@ -413,7 +413,7 @@ def main() -> None:
     if env.get("KEYCLOAK_ADMIN_URL"):
         from .keycloak import Keycloak
         kc = Keycloak(env["KEYCLOAK_ADMIN_URL"], env.get("KEYCLOAK_REALM", "mini-platform"),
-                      env["KEYCLOAK_CLIENT_ID"], env["KEYCLOAK_CLIENT_SECRET"], env.get("KEYCLOAK_HOST") or None)
+                      env["KEYCLOAK_GROUPS_CLIENT_ID"], env["KEYCLOAK_GROUPS_CLIENT_SECRET"], env.get("KEYCLOAK_HOST") or None)
     grouped_at = 0.0
     # model onboarding runs (onboarding.py), in the pipeline's namespace; unset: none
     kube = onboarding.Kube(env["ONBOARDING_NAMESPACE"]) if env.get("ONBOARDING_NAMESPACE") else None
