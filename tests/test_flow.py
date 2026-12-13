@@ -418,7 +418,7 @@ def test_the_registry_keeps_agentregistry_current(world, monkeypatch):
     assert [s["metadata"]["name"] for s in servers] == ["platform-tools"]     # the catalog's mcpServers
     assert servers[0]["spec"]["remote"]["url"].endswith("/mcp")
     agents = [d for d in docs if d["kind"] == "Agent"]
-    assert len(agents) == 4
+    assert len(agents) == len(SEED["agent"])
     assert all(a["spec"].get("mcpServers") in (None, [{"kind": "MCPServer", "name": "platform-tools"}]) for a in agents)
 
 
