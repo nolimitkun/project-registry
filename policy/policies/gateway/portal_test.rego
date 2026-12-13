@@ -194,3 +194,17 @@ test_gates_are_decided_by_security_then_the_platform_team if {
 	portal.gate_approvers.prod == {"platform"}
 	not "other" in object.keys(portal.gate_approvers)
 }
+
+test_project_resources_need_the_platform_team_to_add if {
+	p := object.union(project, {"resources": {"langfuse": {}}})
+	roles("project", "update", project, p) == {"project_owner", "platform"}
+	more := object.union(p, {"resources": {"langfuse": {}, "bucket": {"quota_gb": 20}}})
+	roles("project", "update", p, more) == {"project_owner", "platform"}
+	roles("project", "update", more, object.union(more, {"resources": {"langfuse": {}, "bucket": {"quota_gb": 50}}})) == {"project_owner", "platform"}
+	roles("project", "update", more, object.union(more, {"resources": {"langfuse": {}, "bucket": {"quota_gb": 5}}})) == {"project_owner"}
+	roles("project", "update", more, project) == {"project_owner"}
+
+	# the groups' members are the owner's to change
+	g := object.union(project, {"resources": {"groups": {"owners": ["a"]}}})
+	roles("project", "update", g, object.union(g, {"resources": {"groups": {"owners": ["a", "b"]}}})) == {"project_owner"}
+}

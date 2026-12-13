@@ -29,6 +29,7 @@ import yaml
 from psycopg.types.json import Jsonb
 
 from . import activation, gatewaychart
+from . import resources as resmod
 from . import onboarding
 from . import keys as keysmod
 from . import ocp as ocpmod
@@ -401,6 +402,19 @@ def main() -> None:
     health = Health(db)
     wake = Wakeup(env["DATABASE_URL"])
     argo_app = env.get("GATEWAY_MODELS_ARGO_APP")       # "<namespace>/<name>": refresh it after a chart
+    # a project's resources (resources.py): their credentials in this KV mount, the
+    # project-resources chart in the same Helm repository as gateway-models, and Keycloak
+    # groups through the registry's own client; each unset: not done
+    res_mount, res_path = env.get("PROJECT_RESOURCES_MOUNT"), env.get("PROJECT_RESOURCES_PATH", "project-resources")
+    res_charts = gatewaychart.HelmRepo(s3, env["GATEWAY_MODELS_BUCKET"], "project-resources") \
+        if res_mount and env.get("GATEWAY_MODELS_BUCKET") else None
+    res_argo_app, resourced, resourced_at = env.get("PROJECT_RESOURCES_ARGO_APP"), None, 0.0
+    kc = None
+    if env.get("KEYCLOAK_ADMIN_URL"):
+        from .keycloak import Keycloak
+        kc = Keycloak(env["KEYCLOAK_ADMIN_URL"], env.get("KEYCLOAK_REALM", "mini-platform"),
+                      env["KEYCLOAK_CLIENT_ID"], env["KEYCLOAK_CLIENT_SECRET"], env.get("KEYCLOAK_HOST") or None)
+    grouped_at = 0.0
     # model onboarding runs (onboarding.py), in the pipeline's namespace; unset: none
     kube = onboarding.Kube(env["ONBOARDING_NAMESPACE"]) if env.get("ONBOARDING_NAMESPACE") else None
 
@@ -468,6 +482,45 @@ def main() -> None:
                 argo.refresh(argo_app)
         charted = state
 
+    def project_resources() -> None:
+        """A project's resources (resources.py): their state, credentials in Vault and the
+        project-resources chart; after every data bundle and every five minutes (grace
+        periods end, and a hand edit in Vault is mended)."""
+        nonlocal resourced, resourced_at
+        state = (store.active(pub.policy_bundle), store.active(pub.data_bundle))
+        if not all(state) or (state == resourced and time.time() - resourced_at < 300):
+            return
+        with db.tx() as c:
+            records = dbm.resources(c)
+            rows = resmod.track(c, resmod.wanted(records), dbm.now())
+        wrote = resmod.write_credentials(signer.vault, res_mount, res_path, rows)
+        if any(wrote.values()):
+            with db.tx() as c:
+                dbm.audit(c, "publisher", "credentials", res_path, None, wrote)    # project ids, no secret
+        if res_charts:
+            version = resmod.publish_chart(res_charts, renderer, state[0], resmod.chart_values(rows, records))
+            if version:
+                with db.tx() as c:
+                    dbm.audit(c, "publisher", "publish", f"project-resources@{version}", None, {"policy": state[0]})
+                if res_argo_app:
+                    argo.refresh(res_argo_app)
+        resourced, resourced_at = state, time.time()
+
+    def groups() -> None:
+        """Keycloak groups of the projects' resources (resources.py), every five minutes
+        and after every data bundle: a membership changed in Keycloak by hand is put back."""
+        nonlocal grouped_at
+        if not store.active(pub.data_bundle) or time.time() - grouped_at < 300:
+            return
+        with db.tx() as c:
+            records = dbm.resources(c)
+            rows = list(c.execute("select * from project_resource"))
+        done = resmod.sync_groups(kc, rows, records)
+        if any(done[k] for k in ("added", "removed", "deleted")):
+            with db.tx() as c:
+                dbm.audit(c, "publisher", "groups", "keycloak", None, done)
+        grouped_at = time.time()
+
     def activate() -> None:
         with db.tx() as c:                          # OPA reports only on changes: check here too
             activation.activate_due(c, pub.data_bundle, activation.ready_opa_pods(),
@@ -500,6 +553,10 @@ def main() -> None:
             health.run("keys", gateway_keys, retry_after=60)    # Vault down or no permission: once a minute
         if ocp:
             health.run("ocp", ocp_pin, retry_after=60)
+        if res_mount:
+            health.run("resources", project_resources, retry_after=60)
+        if kc:
+            health.run("groups", groups, retry_after=60)
         health.run("activation", activate)
         if kube:
             health.run("onboarding", lambda: onboarding.step(db, kube, file_catalog), retry_after=60)
@@ -511,6 +568,12 @@ def main() -> None:
                 health.run("keys", gateway_keys, retry_after=60)
             if ocp:
                 health.run("ocp", ocp_pin, retry_after=60)
+            if res_mount:
+                resourced = None                    # the records changed: now
+                health.run("resources", project_resources, retry_after=60)
+            if kc:
+                grouped_at = 0.0
+                health.run("groups", groups, retry_after=60)
             sync()                                  # the agents may have changed
             time.sleep(interval)                    # batches: OPA reloads at most this often
             continue

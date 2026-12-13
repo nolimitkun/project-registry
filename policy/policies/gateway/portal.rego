@@ -92,6 +92,25 @@ known_triggers := {
 	"model.price_changed", "tool.risk_lowered", "catalog.access_changed",
 }
 
+# A tool the platform sets up for the project (resources: a Langfuse project, a bucket,
+# Keycloak groups), or a bigger bucket quota: the platform team, whatever the setting.
+# Dropping one, or changing who is in the groups, is the project owner's.
+floor contains "platform" if {
+	change.kind == "project"
+	change.op != "delete"
+	some kind, _ in object.get(after, "resources", {})
+	not kind in object.keys(object.get(before, "resources", {}))
+}
+
+floor contains "platform" if {
+	change.kind == "project"
+	change.op != "delete"
+	quota(after) > quota(before)
+	object.get(before, ["resources", "bucket"], null) != null
+}
+
+quota(p) := object.get(p, ["resources", "bucket", "quota_gb"], 10)
+
 # --- the triggers: what a change does ---
 triggers contains "project.create" if {
 	change.kind == "project"

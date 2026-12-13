@@ -726,6 +726,13 @@ def create_app(reg: Registry) -> FastAPI:
         if not owner or owner["project"] != oid:
             raise HTTPException(404, f"key {key_id} is not one of project {oid}'s")
 
+    @app.get("/projects/{oid}/resources")
+    def project_resources(oid: str, user: User = Depends(current_user)):
+        """Where each of the project's tools stands (resources.py): no credential."""
+        with reg.db.tx() as c:
+            return [{k: (v.isoformat() if hasattr(v, "isoformat") else v) for k, v in r.items()}
+                    for r in c.execute("select * from project_resource where project = %s order by kind", (oid,))]
+
     @app.get("/projects/{oid}/keys")
     def project_keys(oid: str, user: User = Depends(current_user)):
         """The project's gateway keys (its own and its agents'): when each was issued, a

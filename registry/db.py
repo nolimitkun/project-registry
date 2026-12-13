@@ -79,6 +79,13 @@ create table if not exists onboarding_run (
 alter table onboarding_run add column if not exists catalog_change_id bigint;
 alter table onboarding_run add column if not exists catalog_error text;
 -- a gate decided in the registry; the publisher applies it (applied: the gate still waited)
+-- a project's resources (resources.py): one row per project and kind (langfuse, bucket,
+-- groups). removed_at: the record no longer asks for it (its grace period runs);
+-- gone_at: the grace period is over and its accounts, keys and groups were taken away.
+create table if not exists project_resource (
+  project text not null, kind text not null check (kind in ('langfuse', 'bucket', 'groups')),
+  created_at timestamptz not null default now(), removed_at timestamptz, gone_at timestamptz,
+  primary key (project, kind));
 create table if not exists onboarding_gate (
   id bigserial primary key, onboarding_id text not null, workflow text not null, gate text not null,
   decision text not null check (decision in ('approve', 'reject')), approver text not null, comment text,

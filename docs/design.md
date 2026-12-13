@@ -551,6 +551,38 @@ mends a hand edit), a row in the publisher's health, and a portal tab.
   and security, whoever asked; a price set later is the cost owners' to decide. A restore from a snapshot brings
   the requests back but no runs: nothing is submitted again.
 
+### Project resources
+
+A project record's `resources` asks the platform to set up its tools: a Langfuse
+project (`langfuse: {}`), a MinIO bucket `project-<id>` with a read-write and a
+read-only account (`bucket: {quota_gb}`), and Keycloak groups `project-<id>-owners`
+and `project-<id>-members` with exactly the users it names (`groups`). Adding one, or
+a bigger quota, needs the platform team (a floor in `portal.rego`); dropping one, or
+changing who is in the groups, is the project owner's.
+
+The publisher keeps them current (`registry/resources.py`, outputs `resources` and
+`groups`), after every data bundle and every five minutes:
+
+- `project_resource` holds each project's kinds. A kind the record drops, or the
+  project's deletion, starts a 7-day grace period, and asking for it again within it
+  changes nothing. After that it is gone: its accounts, API keys, credentials and
+  groups are taken away. A bucket and a Langfuse project's data are never deleted by
+  the registry: a person does that.
+- Credentials live in Vault, `<mount>/project-resources/<project>`: the Langfuse key
+  pair and the bucket's secret keys (its access keys are `<bucket>-rw` and
+  `<bucket>-ro`), made once and kept. VSO delivers them as Secret
+  `<project>-project-resources`.
+- The `project-resources` chart (`policy/charts/project-resources`) is published
+  next to `gateway-models`, with the projects as its values, and Argo CD installs it:
+  the Secrets, and the Jobs that create the Langfuse projects, buckets and accounts.
+- Groups go through the registry's own Keycloak client. It touches only groups it
+  made (attribute `project-registry-project`), so a project can never take over a
+  realm group such as `cost-owners`. A user Keycloak doesn't know is skipped and
+  logged.
+
+`GET /projects/{id}/resources` says where each kind stands; the portal shows it on
+the project page and edits it in the project form.
+
 ### Rotating the signing key
 
 OPA verifies each bundle with the one key its config names for it

@@ -1,0 +1,12 @@
+apiVersion: v2
+name: project-resources
+description: >-
+  The tools the platform sets up for each project, from the registry's project
+  records (resources): a Langfuse project with an API key pair, and a MinIO bucket
+  with a read-write and a read-only account. The project registry writes their
+  credentials to Vault and packages this chart at the active policy commit, with
+  the projects as its values; the deployment repo's Argo CD application installs it
+  with the platform's own values (vault, langfuse, minio).
+type: application
+# The registry sets the version (1.0.<publication>) and appVersion (the policy commit).
+version: 0.0.0

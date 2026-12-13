@@ -1,0 +1,107 @@
+{{- $want := list }}{{- range $i, $p := .Values.projects }}{{ if $p.langfuse }}{{ $want = append $want (dict "id" $p.id "env" (include "project-resources.prefix" $i)) }}{{ end }}{{ end }}
+{{- $gone := list }}{{- range .Values.removed }}{{ if .langfuse }}{{ $gone = append $gone .id }}{{ end }}{{ end }}
+{{- if or $want $gone }}
+{{- $l := .Values.langfuse }}
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: project-resources-langfuse
+data:
+  projects.json: {{ dict "want" $want "gone" $gone | toJson | quote }}
+  provision.js: |
+    // Each project's Langfuse project (its id is the project's) and one API key, the
+    // pair in its Secret; for a removed project, the registry's API keys are deleted
+    // and its data stays. Langfuse's own Prisma client, as the deployment repo's
+    // langfuse-project chart does.
+    const crypto = require("crypto");
+    const fs = require("fs");
+    process.env.DATABASE_URL =
+      `postgresql://${encodeURIComponent(process.env.DATABASE_USERNAME)}` +
+      `:${encodeURIComponent(process.env.DATABASE_PASSWORD)}` +
+      `@${process.env.DATABASE_HOST}/${process.env.DATABASE_NAME}`;
+    const { PrismaClient } = require("@prisma/client");
+    const bcrypt = require("/app/node_modules/.pnpm/bcryptjs@2.4.3/node_modules/bcryptjs");
+    const prisma = new PrismaClient();
+    const NOTE = "project-registry";
+    const { want, gone } = JSON.parse(fs.readFileSync("/provision/projects.json", "utf8"));
+
+    function fastHash(secret, salt) {
+      const saltHash = crypto.createHash("sha256").update(salt, "utf8").digest("hex");
+      return crypto.createHash("sha256").update(secret).update(saltHash).digest("hex");
+    }
+
+    async function provision(p) {
+      const pub = process.env[`${p.env}LANGFUSE_PUBLIC_KEY`];
+      const secret = process.env[`${p.env}LANGFUSE_SECRET_KEY`];
+      if (!pub || !secret) throw new Error(`project ${p.id}: no key pair in its Secret yet`);
+      const key = {
+        projectId: p.id,
+        hashedSecretKey: await bcrypt.hash(secret, 11),
+        fastHashedSecretKey: fastHash(secret, process.env.SALT),
+        displaySecretKey: `${secret.slice(0, 6)}...${secret.slice(-4)}`,
+        note: NOTE,
+        scope: "PROJECT",
+      };
+      await prisma.$transaction([
+        prisma.project.upsert({
+          where: { id: p.id },
+          update: {},
+          create: { id: p.id, name: p.id, orgId: process.env.LANGFUSE_ORGANIZATION_ID,
+                    metadata: { provisionedBy: NOTE } },
+        }),
+        // the pair in Vault is the only key of the registry's: an older one goes
+        prisma.apiKey.deleteMany({ where: { projectId: p.id, note: NOTE, publicKey: { not: pub } } }),
+        prisma.apiKey.upsert({ where: { publicKey: pub }, update: key,
+                               create: { id: crypto.randomUUID(), publicKey: pub, ...key } }),
+      ]);
+      console.log(`Langfuse project ${p.id}: provisioned`);
+    }
+
+    async function main() {
+      for (const p of want) await provision(p);
+      for (const id of gone) {
+        const { count } = await prisma.apiKey.deleteMany({ where: { projectId: id, note: NOTE } });
+        console.log(`Langfuse project ${id}: removed, ${count} API key(s) deleted; its data stays`);
+      }
+    }
+
+    main().finally(() => prisma.$disconnect()).catch((e) => { console.error(e); process.exit(1); });
+---
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: project-resources-langfuse
+  annotations:
+    argocd.argoproj.io/hook: Sync
+    argocd.argoproj.io/hook-delete-policy: BeforeHookCreation,HookSucceeded
+spec:
+  backoffLimit: 6
+  ttlSecondsAfterFinished: 300
+  template:
+    spec:
+      restartPolicy: Never
+      containers:
+        - name: provision
+          image: {{ $l.image }}
+          command: ["node", "/provision/provision.js"]
+          env:
+            - {name: NODE_PATH, value: /app/node_modules}
+            - {name: DATABASE_HOST, value: {{ $l.database.host | quote }}}
+            - {name: DATABASE_NAME, value: {{ $l.database.name | quote }}}
+            - {name: DATABASE_USERNAME, value: {{ $l.database.username | quote }}}
+            - name: DATABASE_PASSWORD
+              valueFrom: {secretKeyRef: {name: {{ $l.database.credentialsSecret }}, key: {{ $l.database.passwordKey }}}}
+            - name: SALT
+              valueFrom: {secretKeyRef: {name: {{ $l.saltSecret.name }}, key: {{ $l.saltSecret.key }}}}
+            - {name: LANGFUSE_ORGANIZATION_ID, value: {{ required "langfuse.organizationId" $l.organizationId | quote }}}
+          envFrom:
+            {{- range $want }}
+            - {prefix: {{ .env }}, secretRef: {name: {{ include "project-resources.secret" .id }}}}
+            {{- end }}
+          resources: {{ toJson $.Values.resources }}
+          volumeMounts:
+            - {name: provision, mountPath: /provision, readOnly: true}
+      volumes:
+        - name: provision
+          configMap: {name: project-resources-langfuse}
+{{- end }}

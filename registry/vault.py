@@ -45,6 +45,13 @@ class Vault:
     def kv_put(self, mount: str, name: str, data: dict) -> None:
         self.post(f"{mount}/data/{name}", {"data": data})
 
+    def kv_delete(self, mount: str, name: str) -> None:
+        """Every version of an entry, and its metadata (gone for good)."""
+        r = requests.delete(f"{self.addr}/v1/{mount}/metadata/{name}", headers={"X-Vault-Token": self.token()},
+                            timeout=10)
+        if r.status_code != 404:
+            r.raise_for_status()
+
 
 class TransitSigner:
     """RS256 signatures from a Vault Transit RSA key (pkcs1v15 over SHA-256).

@@ -303,9 +303,23 @@ async function viewProjects() {
     newProjectPanel());
 }
 
+// A project's tools as asked for, and where each stands (resources.py): set up, or going after its grace period.
+function resourcesText(spec, rows) {
+  const state = Object.fromEntries((rows || []).map((r) => [r.kind, r]));
+  const out = [];
+  for (const k of ["langfuse", "bucket", "groups"]) {
+    const s = state[k], asked = (spec || {})[k];
+    if (!asked && !(s && !s.gone_at)) continue;
+    const label = k === "bucket" ? `bucket (${(asked || {}).quota_gb ?? 10} GiB)` : k === "groups" ? `groups (${((asked || {}).owners || []).length} owners, ${((asked || {}).members || []).length} members)` : "Langfuse";
+    out.push(s && s.removed_at ? `${label}: goes ${new Date(new Date(s.removed_at).getTime() + 7 * 864e5).toISOString().slice(0, 10)}` : label);
+  }
+  return out.length ? out : null;
+}
+
 async function viewProject(id) {
-  const [record, changes, settings, models, agents] = await Promise.all([api("GET", `/projects/${encodeURIComponent(id)}`),
-    api("GET", `/changes?object_id=${encodeURIComponent(id)}&limit=20`), api("GET", "/settings"), api("GET", "/models"), api("GET", "/agents")]);
+  const [record, changes, settings, models, agents, res] = await Promise.all([api("GET", `/projects/${encodeURIComponent(id)}`),
+    api("GET", `/changes?object_id=${encodeURIComponent(id)}&limit=20`), api("GET", "/settings"), api("GET", "/models"), api("GET", "/agents"),
+    api("GET", `/projects/${encodeURIComponent(id)}/resources`).catch(() => [])]);
   // An agent's keys are on its own record, so a project whose callers are all agents has no keys of its own.
   const agentKeys = Object.entries(agents).filter(([, a]) => a.project === id).flatMap(([aid, a]) => (a.keys || []).map((k) => `${k} (agent ${aid})`));
   const p = record.spec;
@@ -316,6 +330,7 @@ async function viewProject(id) {
     ["Models", (p.models || {}).allow || ["*"]], ["Model for auto", p.routing || "cheapest"], ["MCP tools", p.mcp_tools],
     ["Requests per minute", (p.limits || {}).requests_per_minute ?? "no limit"], ["Tokens per minute", (p.limits || {}).tokens_per_minute ?? "no limit"],
     ["Budget per 30 days", p.budget ? `$${p.budget.usd_per_30_days}` : "no cap"], ["Keys", p.keys], ["Agents' keys", agentKeys], ["Per-key limits", keyLimitsText(p.key_limits)], ["Calls deployments directly", p.deployments ? "yes" : "no"],
+    ["Tools", resourcesText(p.resources, res)],
   ].flatMap(([k, v]) => [el("dt", {}, k), el("dd", {}, fmt(v))]));
   const open = changes.find((c) => ["pending_approval", "approved", "publishing"].includes(c.state));
   show(
@@ -356,6 +371,12 @@ function projectForm(id, p, classes, modelNames, allKeys) {
     budget: el("input", { type: "number", min: "0", step: "any", value: p.budget ? p.budget.usd_per_30_days : "" }),
     keys: el("textarea", {}, lines(p.keys)),
     deployments: el("input", p.deployments ? { type: "checkbox", checked: "" } : { type: "checkbox" }),
+    langfuse: el("input", (p.resources || {}).langfuse ? { type: "checkbox", checked: "" } : { type: "checkbox" }),
+    bucket: el("input", (p.resources || {}).bucket ? { type: "checkbox", checked: "" } : { type: "checkbox" }),
+    quota: el("input", { type: "number", min: "1", max: "1000", value: ((p.resources || {}).bucket || {}).quota_gb ?? 10, style: "width:7em" }),
+    groups: el("input", (p.resources || {}).groups ? { type: "checkbox", checked: "" } : { type: "checkbox" }),
+    owners: el("textarea", {}, lines(((p.resources || {}).groups || {}).owners)),
+    members: el("textarea", {}, lines(((p.resources || {}).groups || {}).members)),
   };
   // One row per key, the project's own and its agents': empty fields leave only the project's limit.
   const keyIds = [...new Set([...allKeys, ...Object.keys(p.key_limits || {})])].sort();
@@ -381,6 +402,13 @@ function projectForm(id, p, classes, modelNames, allKeys) {
       limits: (() => { const o = {}; const r = num(f.rpm, "Requests per minute"), t = num(f.tpm, "Tokens per minute"); if (r) o.requests_per_minute = r; if (t) o.tokens_per_minute = t; return Object.keys(o).length ? o : null; })(),
       budget: (() => { if (f.budget.value.trim() === "") return null; const n = Number(f.budget.value); if (!(n > 0)) throw new Error("Budget: more than 0 USD, or empty for no cap"); return { usd_per_30_days: n }; })(),
       keys: list(f.keys), deployments: f.deployments.checked || null,
+      resources: (() => {
+        const r = {};
+        if (f.langfuse.checked) r.langfuse = {};
+        if (f.bucket.checked) r.bucket = { quota_gb: num(f.quota, "Bucket quota") || 10 };
+        if (f.groups.checked) { const g = {}, o = list(f.owners), m = list(f.members); if (o.length) g.owners = o; if (m.length) g.members = m; r.groups = g; }
+        return Object.keys(r).length ? r : null;
+      })(),
       key_limits: (() => {
         const o = {};
         for (const [k, i] of Object.entries(keyInputs)) {
@@ -401,7 +429,7 @@ function projectForm(id, p, classes, modelNames, allKeys) {
     const spec = {};
     for (const [k, v] of Object.entries(want)) {
       if (json(curOf(k)) === json(v)) continue;
-      spec[k] = ["limits", "budget", "models"].includes(k) ? sub(p[k], v)
+      spec[k] = ["limits", "budget", "models", "resources"].includes(k) ? sub(p[k], v)
         // per key: a removed key, or a removed limit of one, as null
         : k === "key_limits" ? (v === null ? null : Object.fromEntries([...new Set([...Object.keys(p.key_limits || {}), ...Object.keys(v)])].map((key) => {
           const cur = (p.key_limits || {})[key], nxt = v[key];
@@ -425,7 +453,13 @@ function projectForm(id, p, classes, modelNames, allKeys) {
       row("Budget, USD per 30 days", f.budget, "Empty: no cap. At the cap the gateway answers 429."),
       row("Keys", f.keys, "One id per line: the project id, or it and a dash and a suffix. A new id gets a key in Vault; a removed one is revoked."),
       row("Per-key limits", keyTable, "A key's own limits, on top of the project's: a call counts against both, and either one used up answers 429. Empty: only the project's. None may exceed the project's own."),
-      row("Calls deployments directly", el("label", {}, f.deployments, " by KServe's path route (the onboarding pipeline)")));
+      row("Calls deployments directly", el("label", {}, f.deployments, " by KServe's path route (the onboarding pipeline)")),
+      row("Tools", el("div", {},
+        el("div", {}, el("label", {}, f.langfuse, " A Langfuse project")),
+        el("div", {}, el("label", {}, f.bucket, " A MinIO bucket, project-" + id + ", of "), f.quota, " GiB"),
+        el("div", {}, el("label", {}, f.groups, " Keycloak groups project-" + id + "-owners and -members")),
+        el("div", { class: "row" }, el("div", {}, "Owners", f.owners), el("div", {}, "Members", f.members))),
+        "Adding one, or a bigger quota, needs the platform team. Their credentials arrive in Secret " + id + "-project-resources. A tool dropped goes after 7 days; the bucket and the Langfuse data stay for a person to delete. Users: Keycloak user names, one per line."));
   return el("div", {}, form,
     proposal("projects", id, "update", body, null, [form]),
     el("details", { style: "margin-top:12px" }, el("summary", { class: "muted" }, "Or edit as a JSON merge patch"),

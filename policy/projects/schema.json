@@ -104,14 +104,20 @@
     "key_limits": {
       "description": "Limits and budget of single keys, on top of the project's: a call counts against both, and either refuses it (429) once used up. Keyed by key id: one of the project's keys or of its agents' (agents/*.yaml). Each value may not exceed the project's own for the same limit, so lowering the project's below a key's needs the key's lowered in the same change. A key dropped from the project's keys is dropped here with it (the registry does it); one dropped from an agent must be dropped here in a change of its own first. A limit a key does not set: only the project's applies.",
       "type": "object",
-      "propertyNames": {"pattern": "^[a-z0-9]([a-z0-9-]{0,62}[a-z0-9])?$"},
+      "propertyNames": {
+        "pattern": "^[a-z0-9]([a-z0-9-]{0,62}[a-z0-9])?$"
+      },
       "additionalProperties": {
         "type": "object",
         "additionalProperties": false,
         "minProperties": 1,
         "properties": {
-          "limits": {"$ref": "#/properties/limits"},
-          "budget": {"$ref": "#/properties/budget"}
+          "limits": {
+            "$ref": "#/properties/limits"
+          },
+          "budget": {
+            "$ref": "#/properties/budget"
+          }
         }
       }
     },
@@ -137,6 +143,57 @@
     "deployments": {
       "description": "May call the self-hosted model deployments directly, by KServe's path route /<namespace>/<name>/v1/... in the catalog's servingNamespaces, bypassing the catalog: the model onboarding pipeline evaluating and smoke-testing exactly what it deployed. Needs onprem among the placements. Default false.",
       "type": "boolean"
+    },
+    "resources": {
+      "description": "Tools the platform sets up for this project, from this record (the registry's resources.py). Each is optional; dropping one (or the project) removes it after a 7-day grace period, except the bucket and the Langfuse project's data, which a person deletes.",
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "langfuse": {
+          "description": "A Langfuse project with this project's id, and one API key pair (Secret <project>-project-resources: LANGFUSE_PUBLIC_KEY, LANGFUSE_SECRET_KEY).",
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {}
+        },
+        "bucket": {
+          "description": "A MinIO bucket project-<project>, with a read-write and a read-only account (S3_ACCESS_KEY/S3_SECRET_KEY, S3_RO_ACCESS_KEY/S3_RO_SECRET_KEY in the same Secret).",
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "quota_gb": {
+              "description": "A hard quota in GiB. Default 10.",
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 1000
+            }
+          }
+        },
+        "groups": {
+          "description": "Keycloak groups <project>-owners and <project>-members in the mini-platform realm, with exactly these users (Keycloak user names).",
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "owners": {
+              "type": "array",
+              "uniqueItems": true,
+              "maxItems": 100,
+              "items": {
+                "type": "string",
+                "pattern": "^[a-z0-9][a-z0-9._@-]{0,254}$"
+              }
+            },
+            "members": {
+              "type": "array",
+              "uniqueItems": true,
+              "maxItems": 1000,
+              "items": {
+                "type": "string",
+                "pattern": "^[a-z0-9][a-z0-9._@-]{0,254}$"
+              }
+            }
+          }
+        }
+      }
     }
   }
 }

@@ -1,0 +1,82 @@
+{{- $want := list }}{{- range $i, $p := .Values.projects }}{{ if $p.bucket }}{{ $want = append $want (dict "id" $p.id "env" (include "project-resources.prefix" $i) "bucket" $p.bucket.name "quota" ($p.bucket.quota_gb | default 10)) }}{{ end }}{{ end }}
+{{- $gone := list }}{{- range .Values.removed }}{{ if .bucket }}{{ $gone = append $gone .bucket.name }}{{ end }}{{ end }}
+{{- if or $want $gone }}
+{{- $m := .Values.minio }}
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: project-resources-minio
+data:
+  provision.sh: |
+    #!/bin/sh
+    # Each project's bucket, its quota, and two accounts, <bucket>-rw (read and write)
+    # and <bucket>-ro (read): those are their access keys; their secret keys are in the
+    # project's Secret. For a removed
+    # project the accounts and policies go; the bucket stays for a person.
+    set -eu
+    mc alias set root "$MINIO_URL" "$MINIO_ROOT_USER" "$MINIO_ROOT_PASSWORD" >/dev/null
+    policy() {  # name bucket actions
+      cat > /tmp/$1.json <<JSON
+    {"Version": "2012-10-17", "Statement": [
+      {"Effect": "Allow", "Action": [$3], "Resource": ["arn:aws:s3:::$2/*"]},
+      {"Effect": "Allow", "Action": ["s3:GetBucketLocation", "s3:ListBucket"], "Resource": ["arn:aws:s3:::$2"]}]}
+    JSON
+      mc admin policy create root "$1" /tmp/$1.json >/dev/null
+    }
+    account() {  # user secret policy
+      mc admin user add root "$1" "$2" >/dev/null
+      mc admin policy attach root "$3" --user "$1" >/dev/null 2>&1 || true   # already attached
+    }
+    {{- range $want }}
+    eval "rw=\${{ .env }}S3_ACCESS_KEY rws=\${{ .env }}S3_SECRET_KEY ro=\${{ .env }}S3_RO_ACCESS_KEY ros=\${{ .env }}S3_RO_SECRET_KEY"
+    mc mb --ignore-existing root/{{ .bucket }} >/dev/null
+    mc quota set root/{{ .bucket }} --size {{ .quota }}GiB >/dev/null
+    policy {{ .bucket }}-rw {{ .bucket }} '"s3:GetObject", "s3:PutObject", "s3:DeleteObject", "s3:AbortMultipartUpload", "s3:ListMultipartUploadParts"'
+    policy {{ .bucket }}-ro {{ .bucket }} '"s3:GetObject"'
+    account "$rw" "$rws" {{ .bucket }}-rw
+    account "$ro" "$ros" {{ .bucket }}-ro
+    echo "bucket {{ .bucket }}: provisioned ({{ .quota }} GiB)"
+    {{- end }}
+    {{- range $gone }}
+    mc admin user remove root {{ . }}-rw >/dev/null 2>&1 || true
+    mc admin user remove root {{ . }}-ro >/dev/null 2>&1 || true
+    mc admin policy remove root {{ . }}-rw >/dev/null 2>&1 || true
+    mc admin policy remove root {{ . }}-ro >/dev/null 2>&1 || true
+    echo "bucket {{ . }}: accounts removed; the bucket stays"
+    {{- end }}
+---
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: project-resources-minio
+  annotations:
+    argocd.argoproj.io/hook: Sync
+    argocd.argoproj.io/hook-delete-policy: BeforeHookCreation,HookSucceeded
+spec:
+  backoffLimit: 6
+  ttlSecondsAfterFinished: 300
+  template:
+    spec:
+      restartPolicy: Never
+      containers:
+        - name: provision
+          image: {{ $m.image }}
+          command: ["/bin/sh", "/provision/provision.sh"]
+          env:
+            - {name: MC_CONFIG_DIR, value: /tmp/mc}
+            - {name: MINIO_URL, value: {{ required "minio.url" $m.url | quote }}}
+            - name: MINIO_ROOT_USER
+              valueFrom: {secretKeyRef: {name: {{ $m.rootSecret.name }}, key: {{ $m.rootSecret.userKey }}}}
+            - name: MINIO_ROOT_PASSWORD
+              valueFrom: {secretKeyRef: {name: {{ $m.rootSecret.name }}, key: {{ $m.rootSecret.passwordKey }}}}
+          envFrom:
+            {{- range $want }}
+            - {prefix: {{ .env }}, secretRef: {name: {{ include "project-resources.secret" .id }}}}
+            {{- end }}
+          resources: {{ toJson $.Values.resources }}
+          volumeMounts:
+            - {name: provision, mountPath: /provision, readOnly: true}
+      volumes:
+        - name: provision
+          configMap: {name: project-resources-minio}
+{{- end }}
