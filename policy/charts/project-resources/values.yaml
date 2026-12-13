@@ -1,0 +1,28 @@
+# From the registry (resources.py), at each publication:
+# projects: what each project has.
+#   - {id, langfuse: true|false, bucket: {name, quota_gb} | null}
+projects: []
+# removed: projects whose resources' grace period is over. Their accounts and API keys
+# are taken away; the bucket and the Langfuse project's data stay for a person.
+#   - {id, langfuse: true|false, bucket: {name} | null}
+removed: []
+
+# From the deployment repo:
+vault:
+  vaultAuthRef: ""
+  mount: ""
+  # each project's credentials: <path>/<project id> (the registry writes them)
+  path: project-resources
+  refreshAfter: 1h
+langfuse:
+  image: langfuse/langfuse:3.174.1
+  organizationId: ""
+  database: {host: "", name: "", username: "", credentialsSecret: "", passwordKey: password}
+  saltSecret: {name: "", key: salt}
+minio:
+  image: quay.io/minio/mc:RELEASE.2024-11-21T17-21-54Z
+  url: ""
+  rootSecret: {name: "", userKey: rootUser, passwordKey: rootPassword}
+resources:
+  requests: {cpu: 25m, memory: 64Mi}
+  limits: {cpu: 250m, memory: 256Mi}
