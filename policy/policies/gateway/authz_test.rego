@@ -20,8 +20,18 @@ with_metadata(md, path, body) := {
 
 chat(project, model) := req(project, "/v1/chat/completions", {"model": model})
 
+# Models of these tests' own, beside the catalog's: the registry runs these tests against
+# its live records, so a test that named a live model would fail a policy change once the
+# catalog dropped that model (select_test.rego has its own catalog for the same reason).
+own_models := object.union(data.registry.catalog.models, {
+	"test-onprem": {"placement": "onprem", "provider": "KServe", "price": {"input": 0, "output": 0}},
+	"test-gcp-flash": {"placement": "gcp", "provider": "VertexAI", "price": {"input": 1.5, "output": 9}},
+	"test-gcp-flash-lite": {"placement": "gcp", "provider": "VertexAI", "price": {"input": 0.3, "output": 2.5}},
+})
+
 test_internal_project_gets_onprem_and_gemini if {
-	authz.allow with input as chat("open-webui", "qwen3.6-27b")
+	authz.allow with input as chat("open-webui", "test-onprem")
+		with data.registry.catalog.models as own_models
 	authz.allow with input as chat("open-webui", "gemini-4-argon")
 }
 
@@ -40,9 +50,11 @@ vault_app := {
 }
 
 test_restricted_project_is_onprem_only if {
-	authz.allow with input as chat("vault-app", "qwen3.6-27b")
+	authz.allow with input as chat("vault-app", "test-onprem")
+		with data.registry.catalog.models as own_models
 		with data.projects["vault-app"] as vault_app
-	not authz.allow with input as chat("vault-app", "gemini-3.5-flash")
+	not authz.allow with input as chat("vault-app", "test-gcp-flash")
+		with data.registry.catalog.models as own_models
 		with data.projects["vault-app"] as vault_app
 	not authz.allow with input as req("vault-app", "/google/speech/v2/projects/p/locations/eu/recognizers/_:recognize", {})
 		with data.projects["vault-app"] as vault_app
@@ -50,15 +62,18 @@ test_restricted_project_is_onprem_only if {
 
 # Even if the generated data listed gcp, the restricted class caps it.
 test_data_class_caps_placement if {
-	not authz.allow with input as chat("vault-app", "gemini-3.5-flash")
+	not authz.allow with input as chat("vault-app", "test-gcp-flash")
+		with data.registry.catalog.models as own_models
 		with data.projects["vault-app"] as object.union(vault_app, {"placement": ["onprem", "gcp"]})
 }
 
 test_models_allow_narrows if {
-	single := object.union(vault_app, {"data_class": "internal", "placement": ["onprem", "gcp"], "models_allow": ["gemini-3.5-*"]})
-	authz.allow with input as chat("vault-app", "gemini-3.5-flash-lite")
+	single := object.union(vault_app, {"data_class": "internal", "placement": ["onprem", "gcp"], "models_allow": ["test-gcp-*"]})
+	authz.allow with input as chat("vault-app", "test-gcp-flash-lite")
+		with data.registry.catalog.models as own_models
 		with data.projects["vault-app"] as single
-	not authz.allow with input as chat("vault-app", "qwen3.6-27b")
+	not authz.allow with input as chat("vault-app", "test-onprem")
+		with data.registry.catalog.models as own_models
 		with data.projects["vault-app"] as single
 	not authz.allow with input as chat("vault-app", "gemini-4-argon")
 		with data.projects["vault-app"] as single
@@ -75,15 +90,19 @@ test_key_must_be_listed if {
 # Keys need both project and key_id: the pre-project {"client": ...} metadata,
 # or a project without a key id, is refused.
 test_incomplete_key_metadata_denied if {
-	not authz.allow with input as with_metadata({"client": "open-webui"}, "/v1/chat/completions", {"model": "qwen3.6-27b"})
-	not authz.allow with input as with_metadata({"project": "open-webui"}, "/v1/chat/completions", {"model": "qwen3.6-27b"})
+	not authz.allow with input as with_metadata({"client": "open-webui"}, "/v1/chat/completions", {"model": "test-onprem"})
+		with data.registry.catalog.models as own_models
+	not authz.allow with input as with_metadata({"project": "open-webui"}, "/v1/chat/completions", {"model": "test-onprem"})
+		with data.registry.catalog.models as own_models
 	not authz.allow with input as with_metadata({"key_id": "open-webui"}, "/v1/models", {})
 }
 
 test_unknown_project_and_model_denied if {
-	not authz.allow with input as chat("stranger", "qwen3.6-27b")
+	not authz.allow with input as chat("stranger", "test-onprem")
+		with data.registry.catalog.models as own_models
 	not authz.allow with input as chat("open-webui", "not-a-model")
-	not authz.allow with input as chat("", "qwen3.6-27b")
+	not authz.allow with input as chat("", "test-onprem")
+		with data.registry.catalog.models as own_models
 }
 
 test_google_api_for_gcp_classes if {
@@ -146,7 +165,8 @@ test_reason if {
 }
 
 test_decision_shape if {
-	authz.decision == {"allowed": true, "dynamic_metadata": open_webui_limits} with input as chat("open-webui", "qwen3.6-27b")
+	authz.decision == {"allowed": true, "dynamic_metadata": open_webui_limits} with input as chat("open-webui", "test-onprem")
+		with data.registry.catalog.models as own_models
 	d := authz.decision with input as chat("open-webui", "deepseek-v4-pro")
 	d.allowed == false
 	d.http_status == 403
@@ -186,8 +206,8 @@ test_catalog_entries_usable_by_some_class if {
 }
 
 test_placement_read_from_catalog if {
-	not authz.allow with input as chat("open-webui", "qwen3.6-27b")
-		with data.registry.catalog.models["qwen3.6-27b"].placement as "external"
+	not authz.allow with input as chat("open-webui", "test-onprem")
+		with data.registry.catalog.models as object.union(own_models, {"test-onprem": {"placement": "external", "provider": "KServe"}})
 	authz.allow with input as chat("open-webui", "new-model")
 		with data.registry.catalog.models["new-model"] as {"placement": "onprem", "provider": "OpenAI"}
 }
@@ -219,8 +239,8 @@ listed(project) := split(d.headers["x-allowed-models"], ",") if {
 }
 
 test_models_listing_names_allowed_models if {
-	l := listed("open-webui")
-	"qwen3.6-27b" in l
+	l := listed("open-webui") with data.registry.catalog.models as own_models
+	"test-onprem" in l
 	"gemini-4-argon" in l
 	"auto" in l
 	"auto-code" in l
@@ -249,7 +269,8 @@ test_models_listing_empty_without_models if {
 }
 
 test_only_models_listing_gets_the_header if {
-	authz.decision == {"allowed": true, "dynamic_metadata": open_webui_limits} with input as chat("open-webui", "qwen3.6-27b")
+	authz.decision == {"allowed": true, "dynamic_metadata": open_webui_limits} with input as chat("open-webui", "test-onprem")
+		with data.registry.catalog.models as own_models
 
 	# A revoked key is refused, without a model list.
 	d := authz.decision with input as req("open-webui", "/v1/models", {})
@@ -263,9 +284,12 @@ test_only_models_listing_gets_the_header if {
 # "kagent" still has everything kagent may use.
 test_agent_key_narrows_models if {
 	authz.allow with input as req_key("kagent", "kagent-k8s-agent", "/v1/chat/completions", {"model": "deepseek-v4-pro"})
-	not authz.allow with input as req_key("kagent", "kagent-k8s-agent", "/v1/chat/completions", {"model": "qwen3.6-27b"})
-	authz.reason == "model qwen3.6-27b is not allowed for agent kagent-k8s-agent (project kagent)" with input as req_key("kagent", "kagent-k8s-agent", "/v1/chat/completions", {"model": "qwen3.6-27b"})
-	authz.allow with input as chat("kagent", "qwen3.6-27b")
+	not authz.allow with input as req_key("kagent", "kagent-k8s-agent", "/v1/chat/completions", {"model": "test-onprem"})
+		with data.registry.catalog.models as own_models
+	authz.reason == "model test-onprem is not allowed for agent kagent-k8s-agent (project kagent)" with input as req_key("kagent", "kagent-k8s-agent", "/v1/chat/completions", {"model": "test-onprem"})
+		with data.registry.catalog.models as own_models
+	authz.allow with input as chat("kagent", "test-onprem")
+		with data.registry.catalog.models as own_models
 }
 
 test_agent_key_lists_only_its_models if {
@@ -427,11 +451,13 @@ open_webui_limits := {"requests_per_minute": 120, "tokens_per_minute": 400000000
 
 # Limits travel with the allow decision; absent ones are sent as unlimited.
 test_limits_in_the_allow_decision if {
-	d := authz.decision with input as chat("open-webui", "qwen3.6-27b")
+	d := authz.decision with input as chat("open-webui", "test-onprem")
+		with data.registry.catalog.models as own_models
 		with data.projects["open-webui"].limits as {"requests_per_minute": 7}
 		with data.projects["open-webui"].budget as {"usd_per_30_days": 2.5}
 	d.dynamic_metadata == {"requests_per_minute": 7, "tokens_per_minute": 4000000000, "budget_micro_usd": 2500000, "key_requests_per_minute": 4000000000, "key_tokens_per_minute": 4000000000, "key_budget_micro_usd": 4000000000}
-	n := authz.decision with input as chat("open-webui", "qwen3.6-27b")
+	n := authz.decision with input as chat("open-webui", "test-onprem")
+		with data.registry.catalog.models as own_models
 		with data.projects["open-webui"] as object.remove(data.projects["open-webui"], ["limits", "budget"])
 	n.dynamic_metadata == {"requests_per_minute": 4000000000, "tokens_per_minute": 4000000000, "budget_micro_usd": 4000000000, "key_requests_per_minute": 4000000000, "key_tokens_per_minute": 4000000000, "key_budget_micro_usd": 4000000000}
 
@@ -443,12 +469,14 @@ test_limits_in_the_allow_decision if {
 # A key's own limits go along as key_*, for its key only; the project's stay as they are.
 test_key_limits_in_the_allow_decision if {
 	kl := {"open-webui": {"limits": {"requests_per_minute": 2}, "budget": {"usd_per_30_days": 0.5}}}
-	d := authz.decision with input as chat("open-webui", "qwen3.6-27b")
+	d := authz.decision with input as chat("open-webui", "test-onprem")
+		with data.registry.catalog.models as own_models
 		with data.projects["open-webui"].key_limits as kl
 	d.dynamic_metadata == object.union(open_webui_limits, {"key_requests_per_minute": 2, "key_budget_micro_usd": 500000})
 
 	# another key of the project: none of its own
-	o := authz.decision with input as req_key("open-webui", "open-webui-other", "/v1/chat/completions", {"model": "qwen3.6-27b"})
+	o := authz.decision with input as req_key("open-webui", "open-webui-other", "/v1/chat/completions", {"model": "test-onprem"})
+		with data.registry.catalog.models as own_models
 		with data.projects["open-webui"].key_limits as kl
 		with data.projects["open-webui"].keys as ["open-webui", "open-webui-other"]
 	o.dynamic_metadata == open_webui_limits
