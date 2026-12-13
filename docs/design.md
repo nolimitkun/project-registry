@@ -517,6 +517,38 @@ data, no export pull requests.
   served as `gateway_key_issued_timestamp_seconds{project, key_id}` for the
   alert on keys not rotated for 90 days.
 
+### The registry as the front door
+
+Everything a team asks the platform for is a record here, approved, audited and
+carried out the same way; the systems behind are set up from the approved records,
+never edited by hand. Each kind follows one pattern: a schema, approval rules in
+`portal.rego`, a publisher step that is idempotent and runs again on a timer (so it
+mends a hand edit), a row in the publisher's health, and a portal tab.
+
+- **MCP servers in agentregistry.** The catalog settings' `mcpServers` (name, then
+  `title`, `description`, `url`); the publisher applies them with the agents
+  (`sync_agentregistry`). A `catalog` change: the platform team and security.
+- **Model onboarding** (`registry/onboarding.py`). An `onboarding` record is one run of
+  the onboarding pipeline: its spec is the workflow's parameters (`hf-repo`,
+  `hf-revision` required; the pipeline's prepare step checks every parameter). Anyone
+  signed in may ask; the platform team and security approve; it can't be edited,
+  only withdrawn (deleted, which stops the run). Once its create change is active,
+  the publisher submits a Workflow from the `model-onboarding` WorkflowTemplate in
+  `ONBOARDING_NAMESPACE`, named `onboard-<id>-<change id>`, and follows it
+  (`onboarding_run`: phase, and each gate waiting, deciding, approved or rejected).
+  A gate is decided in the portal or by `POST /onboarding/{id}/gates/{gate}`
+  (`decision`, `comment`): by a role `portal.gate_approvers` names (security: the
+  security team; prod: the platform team), never by the requester. The publisher
+  then acts as the pipeline's approval sensor: impersonating `onboarding-approver`,
+  the one identity the pipeline's admission policy lets write `approval-*` records,
+  it writes `approval-<workflow>-<gate>` and resumes the gate's wait node; the
+  pipeline's gate-check reads the record as before. A run with a `catalog-name` ends
+  with its release (the pipeline's `catalog-change` output), which the publisher files
+  as a catalog change in the requester's name: the release fields of a model the
+  catalog has, or a new KServe on-prem model at price 0 with `auto: false`, so whether
+  `auto` may pick it stays a decision of its own. A restore from a snapshot brings
+  the requests back but no runs: nothing is submitted again.
+
 ### Rotating the signing key
 
 OPA verifies each bundle with the one key its config names for it

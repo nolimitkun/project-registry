@@ -29,6 +29,7 @@ import yaml
 from psycopg.types.json import Jsonb
 
 from . import activation, gatewaychart
+from . import onboarding
 from . import keys as keysmod
 from . import ocp as ocpmod
 from .health import Health
@@ -400,6 +401,19 @@ def main() -> None:
     health = Health(db)
     wake = Wakeup(env["DATABASE_URL"])
     argo_app = env.get("GATEWAY_MODELS_ARGO_APP")       # "<namespace>/<name>": refresh it after a chart
+    # model onboarding runs (onboarding.py), in the pipeline's namespace; unset: none
+    kube = onboarding.Kube(env["ONBOARDING_NAMESPACE"]) if env.get("ONBOARDING_NAMESPACE") else None
+
+    def file_catalog(run: dict, op: str, name: str, spec: dict) -> int:
+        """A successful run's release, filed as a catalog change through the registry's own
+        submit (validated, its approvals from OPA, its auto picks), in the requester's
+        name so they can't approve it; with the platform team's right to propose one."""
+        from .api import ChangeIn, Registry                  # the API's checks, not a copy
+        from .auth import User
+        reg = Registry(db, renderer, store, env["OPA_URL"])
+        ch = reg.submit(User(run["requester"], {"platform-admins"}), "model", name, op,
+                        ChangeIn(spec=spec, comment=f"release of onboarding {run['id']} ({run['workflow']})"))
+        return ch["id"]
 
     # Each output is one step per round (health.py): it finishes or raises, and a failure is
     # recorded, served on /metrics and retried, while the other outputs go on.
@@ -487,6 +501,8 @@ def main() -> None:
         if ocp:
             health.run("ocp", ocp_pin, retry_after=60)
         health.run("activation", activate)
+        if kube:
+            health.run("onboarding", lambda: onboarding.step(db, kube, file_catalog), retry_after=60)
         if health.run("data", pub.publish_once):
             # what follows from the new bundle goes out now, not after the batch interval
             if charts:

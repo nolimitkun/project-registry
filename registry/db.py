@@ -68,7 +68,22 @@ create table if not exists gateway_key (
 -- approvals), as a named constraint so a new kind is one migration
 alter table resource drop constraint if exists resource_kind_check;
 alter table resource add constraint resource_kind_check check (kind in (
-  'project', 'agent', 'exception', 'model', 'google_api', 'tool', 'catalog', 'setting'));
+  'project', 'agent', 'exception', 'model', 'google_api', 'tool', 'catalog', 'setting', 'onboarding'));
+-- a model onboarding request's run (onboarding.py): its workflow, where it is, its gates
+create table if not exists onboarding_run (
+  id text primary key, change_id bigint not null, workflow text not null, requester text not null,
+  phase text not null, message text not null default '', gates jsonb not null default '{}',
+  updated_at timestamptz not null default now());
+-- the catalog change a successful run filed (0: the catalog already pointed at its release;
+-- -1: the registry refused it, catalog_error says why)
+alter table onboarding_run add column if not exists catalog_change_id bigint;
+alter table onboarding_run add column if not exists catalog_error text;
+-- a gate decided in the registry; the publisher applies it (applied: the gate still waited)
+create table if not exists onboarding_gate (
+  id bigserial primary key, onboarding_id text not null, workflow text not null, gate text not null,
+  decision text not null check (decision in ('approve', 'reject')), approver text not null, comment text,
+  decided_at timestamptz not null default now(), applied_at timestamptz, applied boolean,
+  unique (workflow, gate));
 -- the states, as a named constraint so a new state is one migration
 alter table change_request drop constraint if exists change_request_state_check;
 alter table change_request add constraint change_request_state_check check (state in (
@@ -105,7 +120,10 @@ CATALOG_KINDS = ("model", "google_api", "tool", "catalog")
 # The policy's parameters reviewers decide (data_classes, autonomy, approvals): like the
 # catalog, a change to one may change any project's decisions.
 SETTING_KINDS = ("setting",)
-KINDS = PROJECT_KINDS + CATALOG_KINDS + SETTING_KINDS
+# Requests the registry carries out rather than publishes (onboarding.py): a model
+# onboarding run. Records like the rest (approval, audit), not part of any bundle.
+REQUEST_KINDS = ("onboarding",)
+KINDS = PROJECT_KINDS + CATALOG_KINDS + SETTING_KINDS + REQUEST_KINDS
 
 
 def resources(c) -> dict[str, dict[str, dict]]:

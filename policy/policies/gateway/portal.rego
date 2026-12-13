@@ -3,7 +3,7 @@
 # data.portal.required_approvals with the change as input:
 #
 #   input.change   {kind: project | agent | exception | policy | model | google_api |
-#                   tool | catalog | setting, object_id,
+#                   tool | catalog | setting | onboarding, object_id,
 #                   op: create | update | delete, before, after}
 #                   before / after: the record (projects/schema.json, agents/schema.json,
 #                   or an exception entry); for a policy change (a commit
@@ -61,6 +61,15 @@ floor contains "platform" if {
 floor contains "platform" if change.kind in (catalog_kinds | {"policy", "setting"})
 
 floor contains "security" if change.kind in {"policy", "setting"}
+
+# A model onboarding run (the registry submits the pipeline once this is approved): the
+# platform team, and security for a new run; withdrawing one is the platform team's.
+floor contains "platform" if change.kind == "onboarding"
+
+floor contains "security" if {
+	change.kind == "onboarding"
+	change.op == "create"
+}
 
 # Direct calls to every on-prem model deployment, past the catalog (deployments: true,
 # for the onboarding pipeline): the platform team and security, whatever the setting.
@@ -211,6 +220,13 @@ may_submit if {
 	change.op == "create"
 }
 
+# Anyone signed in may ask for a model to be onboarded, too: a new run needs the
+# platform team and security, and its gates are decided by gate_approvers (below).
+may_submit if {
+	change.kind == "onboarding"
+	change.op == "create"
+}
+
 # Otherwise the project's owners, for the project and its agents and exceptions
 # (not the catalog or the settings: they have no owner group),
 may_submit if {
@@ -222,3 +238,11 @@ may_submit if {
 # and the platform team, for any project. Proposing is not approving: their
 # change still needs the approvals above, from someone else.
 may_submit if "platform-admins" in input.groups
+
+# --- who decides a model onboarding run's gates (the registry asks data.portal.gate_approvers
+# with input.gate; never the run's requester, the registry checks that) ---
+# security: the scan, licence and safety evaluations before HPRD; prod: the release.
+gate_approvers := {
+	"security": {"security"},
+	"prod": {"platform"},
+}
