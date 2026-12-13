@@ -412,8 +412,6 @@ def test_inert_paths():
 
 
 def test_a_policy_change_shows_its_diff_and_test_summary(world):
-    from fastapi.testclient import TestClient
-    from registry import api as apimod
     db, watch, first = world["db"], world["watch"], world["first"]
     (world["repo"] / "docs").mkdir()
     (world["repo"] / "docs" / "why.md").write_text("because\n")

@@ -105,8 +105,8 @@ allowed(p) = { m in catalog
 ```
 
 - **The data class caps placement,** even if the generated data says otherwise.
-- **Exceptions** live in `projects/_exceptions.yaml`, owned by the platform
-  team, not in the project's own file.
+- **Exceptions** are records of their own (rendered to `projects/_exceptions.yaml`
+  for the generators), owned by the platform team, not part of the project's record.
 - **Model patterns use `glob.match(pattern, null, m)`.** With `[]` as the
   delimiters OPA defaults to `.`, and `*` would not match the dot in
   `qwen3.6-27b`. The `null` matches `fnmatch` in the generator.
@@ -181,8 +181,9 @@ orders, so only a caller that names it, or `fixed:<model>`, gets it, and no task
 list may name it. It is for a model the catalog lists but `auto` shouldn't pick
 on price alone, such as a small one scaled to zero.
 
-**Prices** come from agentgateway v1.7.0's built-in price table, the same
-rates behind its cost metrics. Each one was checked against
+**Prices** come from the running agentgateway's built-in price table, the same
+rates behind its cost metrics (v1.7.0 when this was written, v1.8.1 now;
+`GatewayModelPriceDrift` fires if the two drift apart). Each one was checked against
 `agentgateway_gen_ai_client_cost_usd_total`. For example, Gemini 4 Argon: 136
 input × $2 + 24 output × $10 per million tokens = $0.000512, exactly what the
 metric recorded. DeepSeek is billed at $0.66 / $1.98. On-prem Qwen costs $0.
@@ -364,6 +365,9 @@ self-heal restored them within seconds. After that, every spike object got the
 | `project` metric label | present on requests and token metrics |
 
 ### 2. VSR for `auto` (VSR 0.4.0, CPU)
+
+Measured with the catalog of the time; `gemini-3.x` and `qwen3.6-27b` have
+since been replaced by Gemini 4 and `qwen4-35b-a3b`.
 
 | Prompt | all placements | on-prem + GCP | on-prem only |
 |--------|----------------|---------------|--------------|
