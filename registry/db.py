@@ -86,6 +86,8 @@ create table if not exists project_resource (
   project text not null, kind text not null check (kind in ('langfuse', 'bucket', 'groups')),
   created_at timestamptz not null default now(), removed_at timestamptz, gone_at timestamptz,
   primary key (project, kind));
+-- the kind's last spec the record asked for (a bucket's quota), kept through its grace period
+alter table project_resource add column if not exists spec jsonb not null default '{}';
 create table if not exists onboarding_gate (
   id bigserial primary key, onboarding_id text not null, workflow text not null, gate text not null,
   decision text not null check (decision in ('approve', 'reject')), approver text not null, comment text,

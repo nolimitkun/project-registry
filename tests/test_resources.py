@@ -22,8 +22,8 @@ def records(**projects):
                         for pid, res in projects.items()}}
 
 
-def row(project, kind, removed=None, gone=None):
-    return {"project": project, "kind": kind, "removed_at": removed, "gone_at": gone}
+def row(project, kind, removed=None, gone=None, spec=None):
+    return {"project": project, "kind": kind, "removed_at": removed, "gone_at": gone, "spec": spec or {}}
 
 
 @pytest.fixture
@@ -99,7 +99,7 @@ def test_credentials_are_made_once_kept_and_deleted_when_gone():
 
 
 def test_chart_values_list_live_projects_and_removed_ones():
-    rows = [row("demo", "langfuse"), row("demo", "bucket"), row("grp", "groups"),
+    rows = [row("demo", "langfuse"), row("demo", "bucket", spec={"quota_gb": 5}), row("grp", "groups"),
             row("old", "bucket", T0, T0), row("old", "langfuse", T0, T0), row("half", "bucket", T0)]
     v = resources.chart_values(rows, records(demo={"langfuse": {}, "bucket": {"quota_gb": 5}}))
     assert v["projects"] == [
@@ -214,3 +214,16 @@ def test_the_chart_is_published_once_per_policy_and_values(tmp_path):
     assert resources.publish_chart(repo, Checkouts(), "a" * 40, v) is None
     assert resources.publish_chart(repo, Checkouts(), "a" * 40, {**v, "removed": [{"id": "x"}]}) == "1.0.2"
     assert repo.newest()["name"] == "project-resources"
+
+
+def test_a_deleted_projects_bucket_keeps_its_quota_through_the_grace_period(db):
+    with db.tx() as c:
+        resources.track(c, resources.wanted(records(demo={"bucket": {"quota_gb": 5}})), T0)
+        rows = resources.track(c, resources.wanted({"project": {}}), T0 + dt.timedelta(days=1))
+    assert resources.chart_values(rows, {"project": {}})["projects"] == [
+        {"id": "demo", "langfuse": False, "bucket": {"name": "project-demo", "quota_gb": 5}}]
+    # a quota changed in the record is what it keeps
+    with db.tx() as c:
+        rows = resources.track(c, resources.wanted(records(demo={"bucket": {"quota_gb": 7}})), T0 + dt.timedelta(days=2))
+        rows = resources.track(c, resources.wanted({"project": {}}), T0 + dt.timedelta(days=3))
+    assert resources.chart_values(rows, {"project": {}})["projects"][0]["bucket"]["quota_gb"] == 7
