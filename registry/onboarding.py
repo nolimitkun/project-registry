@@ -1,0 +1,296 @@
+"""Model onboarding through the registry: a request record, the run it starts, its gates.
+
+An `onboarding` record asks for one run of the model onboarding pipeline (nolimitkun/
+model-onboarding-pipeline): its spec is the run's workflow parameters. Once the request
+is approved (portal.rego: the platform team and security), the publisher submits a
+Workflow from the `model-onboarding` WorkflowTemplate, follows it, and records each
+human gate it reaches (`security`, `prod`) in onboarding_run.
+
+A gate is decided in the registry (POST /onboarding/{id}/gates/{gate}): by a role
+portal.rego's gate_approvers names for it, never by whoever asked for the run. The
+publisher then does what the pipeline's approval sensor does, as that sensor's service
+account (impersonated: the registry may act as onboarding-approver and nothing else):
+it writes the ConfigMap approval-<workflow>-<gate> with the decision and resumes the
+gate's wait node. The pipeline's own gate-check still reads that ConfigMap, and its
+admission policy still refuses one written by anybody else.
+
+Deleting the request stops its run (the pipeline's exit handler cleans up).
+
+A run with a `catalog-name` ends with its release as the pipeline's `catalog-change`
+output. The publisher files that as a catalog change, on the requester's behalf (so
+they can't approve it): the model's `deployment` and `servedModel` for a model the
+catalog has; for a new name, a KServe on-prem model at price 0 with `auto: false`,
+so whether `auto` may pick it stays a separate decision. The catalog change is
+approved like any other (the platform team and security).
+"""
+from __future__ import annotations
+
+import json
+import logging
+import re
+from datetime import datetime, timezone
+from pathlib import Path
+
+import requests
+from psycopg.types.json import Jsonb
+
+log = logging.getLogger("onboarding")
+
+SA = Path("/var/run/secrets/kubernetes.io/serviceaccount")
+TEMPLATE = "model-onboarding"
+APPROVER = "onboarding-approver"
+GATES = ("security", "prod")
+FINAL = {"Succeeded", "Failed", "Error", "Withdrawn"}
+
+ID_RE = re.compile(r"^[a-z0-9]([a-z0-9-]{0,38}[a-z0-9])?$")        # leaves room in a workflow name
+PARAM_RE = re.compile(r"^[a-z][a-z0-9-]{0,62}$")
+REPO_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]*/[A-Za-z0-9][A-Za-z0-9._-]*$")
+SHA_RE = re.compile(r"^[0-9a-f]{40}$")
+
+
+def validate(oid: str, spec: dict | None) -> list[str]:
+    """The request's shape. What each parameter may be is the pipeline's to check (its
+    prepare step validates every parameter and fails the run at once)."""
+    errors = []
+    if not ID_RE.match(oid):
+        errors.append("the id must be a DNS label of at most 40 characters")
+    if not isinstance(spec, dict) or set(spec) - {"parameters", "note"}:
+        return errors + ["the spec has parameters and an optional note, nothing else"]
+    params = spec.get("parameters")
+    if not isinstance(params, dict):
+        return errors + ["parameters: a mapping of the workflow's parameters to strings"]
+    for k, v in params.items():
+        if not PARAM_RE.match(str(k)):
+            errors.append(f"parameters: {k!r} is not a workflow parameter name")
+        elif not isinstance(v, str) or len(v) > 4096:
+            errors.append(f"parameters.{k}: must be a string of at most 4096 characters")
+    if not REPO_RE.match(str(params.get("hf-repo", ""))):
+        errors.append("parameters.hf-repo: the Hugging Face repository, org/name")
+    if not SHA_RE.match(str(params.get("hf-revision", ""))):
+        errors.append("parameters.hf-revision: the repository's commit, 40 hex digits")
+    if "note" in spec and not isinstance(spec["note"], str):
+        errors.append("note: a string")
+    return errors
+
+
+def workflow_name(oid: str, change_id: int) -> str:
+    return f"onboard-{oid}-{change_id}"
+
+
+def label(value: str) -> str:
+    """A label value (the requester's name), as Argo writes its creator label."""
+    return re.sub(r"[^A-Za-z0-9_.-]", ".", value)[:63].strip("._-") or "unknown"
+
+
+def manifest(oid: str, change_id: int, spec: dict, namespace: str, requester: str) -> dict:
+    return {
+        "apiVersion": "argoproj.io/v1alpha1",
+        "kind": "Workflow",
+        "metadata": {
+            "name": workflow_name(oid, change_id),
+            "namespace": namespace,
+            "labels": {"registry.mini-platform/onboarding": oid,
+                       "registry.mini-platform/requester": label(requester)},
+        },
+        "spec": {
+            "workflowTemplateRef": {"name": TEMPLATE},
+            "arguments": {"parameters": [{"name": k, "value": v}
+                                         for k, v in sorted(spec["parameters"].items())]},
+        },
+    }
+
+
+def status(wf: dict) -> dict:
+    """{phase, message, gates: {gate: waiting | approved | rejected}} of a Workflow. A gate
+    is the pipeline's human-gate step: a wait node (suspend) then a check node."""
+    st = wf.get("status") or {}
+    nodes = st.get("nodes") or {}
+    gates: dict[str, str] = {}
+    for node in nodes.values():
+        if node.get("templateName") != "human-gate":
+            continue
+        params = {p["name"]: p.get("value") for p in (node.get("inputs") or {}).get("parameters") or []}
+        gate = params.get("gate")
+        if not gate:
+            continue
+        inner = {n.get("displayName"): n for n in nodes.values() if n.get("boundaryID") == node["id"]}
+        wait, check = inner.get("wait"), inner.get("check")
+        if check and check.get("phase") == "Succeeded":
+            gates[gate] = "approved"
+        elif check and check.get("phase") in ("Failed", "Error"):
+            gates[gate] = "rejected"
+        elif wait and wait.get("phase") == "Running":
+            gates[gate] = "waiting"
+        elif wait:
+            gates[gate] = "deciding"
+    return {"phase": st.get("phase") or "Pending", "message": st.get("message") or "", "gates": gates}
+
+
+def catalog_change(wf: dict) -> dict | None:
+    """The run's release for the catalog (its global output catalog-change), if any."""
+    for p in ((wf.get("status") or {}).get("outputs") or {}).get("parameters") or []:
+        if p.get("name") == "catalog-change" and p.get("value"):
+            try:
+                cc = json.loads(p["value"])
+            except ValueError:
+                return None
+            return cc if isinstance(cc, dict) and cc.get("catalog") and cc.get("deployment") else None
+    return None
+
+
+def catalog_spec(cc: dict, existing: dict | None) -> tuple[str, dict] | None:
+    """(op, spec) of the catalog change for a release, or None: nothing to change."""
+    release = {"deployment": cc["deployment"], "servedModel": cc["servedModel"]}
+    if existing is None:
+        return "create", {"placement": "onprem", "provider": "KServe", "price": {"input": 0, "output": 0},
+                          "auto": False, **release}
+    if {k: existing.get(k) for k in release} == release:
+        return None
+    return "update", release
+
+
+def waiting_node(wf: dict, gate: str) -> str | None:
+    """The id of the gate's wait node while it waits."""
+    nodes = (wf.get("status") or {}).get("nodes") or {}
+    for node in nodes.values():
+        if node.get("templateName") != "human-gate":
+            continue
+        params = {p["name"]: p.get("value") for p in (node.get("inputs") or {}).get("parameters") or []}
+        if params.get("gate") != gate:
+            continue
+        for n in nodes.values():
+            if n.get("boundaryID") == node["id"] and n.get("displayName") == "wait" and n.get("phase") == "Running":
+                return n["id"]
+    return None
+
+
+class Kube:
+    """The few Kubernetes calls a run needs, with the publisher's service account token."""
+
+    def __init__(self, namespace: str, sa: Path = SA, api: str = "https://kubernetes.default.svc"):
+        self.ns, self.sa, self.api = namespace, sa, api
+
+    def _call(self, method: str, path: str, as_approver: bool = False, **kw) -> requests.Response:
+        headers = {"Authorization": f"Bearer {(self.sa / 'token').read_text()}", **kw.pop("headers", {})}
+        if as_approver:
+            headers["Impersonate-User"] = f"system:serviceaccount:{self.ns}:{APPROVER}"
+        return requests.request(method, f"{self.api}{path}", headers=headers, verify=str(self.sa / "ca.crt"),
+                                timeout=15, **kw)
+
+    def _wf(self, name: str = "") -> str:
+        return f"/apis/argoproj.io/v1alpha1/namespaces/{self.ns}/workflows" + (f"/{name}" if name else "")
+
+    def submit(self, body: dict) -> None:
+        r = self._call("POST", self._wf(), json=body)
+        if r.status_code != 409:                      # submitted before (a retry): the same run
+            r.raise_for_status()
+
+    def get(self, name: str) -> dict | None:
+        r = self._call("GET", self._wf(name))
+        if r.status_code == 404:
+            return None
+        r.raise_for_status()
+        return r.json()
+
+    def stop(self, name: str) -> None:
+        r = self._call("PATCH", self._wf(name), json={"spec": {"shutdown": "Stop"}},
+                       headers={"Content-Type": "application/merge-patch+json"})
+        if r.status_code != 404:
+            r.raise_for_status()
+
+    def decide(self, name: str, gate: str, decision: str, approver: str, comment: str) -> bool:
+        """As onboarding-approver: records the decision, then resumes the gate's wait node.
+        False if the gate isn't waiting (any more): nothing is written."""
+        wf = self.get(name)
+        node = waiting_node(wf, gate) if wf else None
+        if not node:
+            return False
+        cm_name = f"approval-{name}-{gate}"
+        cm = {"apiVersion": "v1", "kind": "ConfigMap",
+              "metadata": {"name": cm_name, "namespace": self.ns},
+              "data": {"decision": "approved" if decision == "approve" else "rejected",
+                       "approver": approver, "comment": comment or "",
+                       "timestamp": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")}}
+        cms = f"/api/v1/namespaces/{self.ns}/configmaps"
+        r = self._call("POST", cms, as_approver=True, json=cm)
+        if r.status_code == 409:
+            r = self._call("PUT", f"{cms}/{cm_name}", as_approver=True, json=cm)
+        r.raise_for_status()
+        # resume: what `argo resume` does without a server, the wait node marked done
+        now = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+        r = self._call("PATCH", self._wf(name), as_approver=True,
+                       json={"status": {"nodes": {node: {"phase": "Succeeded", "finishedAt": now,
+                                                         "message": f"decided in the project registry by {approver}"}}}},
+                       headers={"Content-Type": "application/merge-patch+json"})
+        r.raise_for_status()
+        return True
+
+
+def step(db, kube: Kube, file_catalog=None) -> int:
+    """One round: submit approved requests, follow their runs, apply gate decisions, stop
+    the runs of deleted requests, and file a successful run's catalog change
+    (file_catalog(run, op, name, spec) -> change id). Returns how many things it did."""
+    done = 0
+    with db.tx() as c:
+        requests_ = {r["id"]: r["spec"] for r in c.execute("select id, spec from resource where kind = 'onboarding'")}
+        runs = {r["id"]: r for r in c.execute("select * from onboarding_run")}
+        created = {r["object_id"]: r for r in c.execute(
+            """select distinct on (object_id) object_id, id, created_by from change_request
+               where kind = 'onboarding' and op = 'create' and state = 'active' order by object_id, id desc""")}
+    for oid, spec in sorted(requests_.items()):
+        if oid in runs or oid not in created:
+            continue
+        ch = created[oid]
+        kube.submit(manifest(oid, ch["id"], spec, kube.ns, ch["created_by"]))
+        with db.tx() as c:
+            c.execute("""insert into onboarding_run (id, change_id, workflow, requester, phase)
+                         values (%s, %s, %s, %s, 'Submitted') on conflict (id) do nothing""",
+                      (oid, ch["id"], workflow_name(oid, ch["id"]), ch["created_by"]))
+        log.info("onboarding %s: submitted %s", oid, workflow_name(oid, ch["id"]))
+        done += 1
+    with db.tx() as c:
+        runs = {r["id"]: r for r in c.execute("select * from onboarding_run where phase <> all(%s)", (sorted(FINAL),))}
+        pending = list(c.execute("select * from onboarding_gate where applied_at is null order by id"))
+    for g in pending:
+        ok = kube.decide(g["workflow"], g["gate"], g["decision"], g["approver"], g["comment"] or "")
+        with db.tx() as c:
+            c.execute("update onboarding_gate set applied_at = now(), applied = %s where id = %s", (ok, g["id"]))
+        log.info("onboarding gate %s of %s: %s by %s%s", g["gate"], g["workflow"], g["decision"], g["approver"],
+                 "" if ok else " (not waiting any more: not applied)")
+        done += 1
+    for oid, run in runs.items():
+        if oid not in requests_:
+            kube.stop(run["workflow"])
+            with db.tx() as c:
+                c.execute("update onboarding_run set phase = 'Withdrawn', updated_at = now() where id = %s", (oid,))
+            done += 1
+            continue
+        wf = kube.get(run["workflow"])
+        st = status(wf) if wf else {"phase": "Error", "message": "the workflow is gone", "gates": {}}
+        if (st["phase"], st["message"], st["gates"]) != (run["phase"], run["message"], run["gates"]):
+            with db.tx() as c:
+                c.execute("update onboarding_run set phase = %s, message = %s, gates = %s, updated_at = now() "
+                          "where id = %s", (st["phase"], st["message"], Jsonb(st["gates"]), oid))
+        cc = catalog_change(wf) if wf and st["phase"] == "Succeeded" else None
+        if cc and file_catalog and run.get("catalog_change_id") is None:
+            with db.tx() as c:
+                row = c.execute("select spec from resource where kind = 'model' and id = %s", (cc["catalog"],)).fetchone()
+            todo = catalog_spec(cc, row["spec"] if row else None)
+            try:
+                cid = file_catalog(run, todo[0], cc["catalog"], todo[1]) if todo else 0
+            except Exception as e:                       # the registry refused it (an HTTPException)
+                code = getattr(e, "status_code", None)
+                if code == 409:                          # another change of that model is open: next round
+                    continue
+                if code is None:
+                    raise
+                with db.tx() as c:                       # refused for good: say why, don't retry
+                    c.execute("update onboarding_run set catalog_change_id = -1, catalog_error = %s where id = %s",
+                              (str(getattr(e, "detail", e))[:2000], oid))
+                continue
+            with db.tx() as c:
+                c.execute("update onboarding_run set catalog_change_id = %s where id = %s", (cid, oid))
+            log.info("onboarding %s: release %s for catalog %s: %s", oid, cc["deployment"], cc["catalog"],
+                     f"change {cid}" if cid else "the catalog points at it already")
+            done += 1
+    return done

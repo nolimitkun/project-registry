@@ -26,7 +26,7 @@ from pydantic import BaseModel
 
 import datetime as dt
 
-from . import activation, approvals, health, picks, usage, wakeup
+from . import activation, approvals, health, onboarding, picks, usage, wakeup
 from . import db as dbm
 from .auth import ROLE_GROUPS, User, current_user
 from . import bundles, insight
@@ -41,13 +41,20 @@ KINDS = {"projects": "project", "agents": "agent", "exceptions": "exception",
          # the catalog: proposed by the platform team (portal.may_submit)
          "models": "model", "google-apis": "google_api", "tools": "tool", "catalog": "catalog",
          # the policy's parameters (data_classes, autonomy, approvals): platform team only
-         "settings": "setting"}
+         "settings": "setting",
+         # requests the registry carries out (onboarding.py): a model onboarding run
+         "onboarding": "onboarding"}
 PORTAL = Path(__file__).resolve().parent / "static" / "portal.html"
 
 
 class ChangeIn(BaseModel):
     spec: dict | None = None             # create: the whole record; update: a merge patch
     owner_group: str | None = None       # create project: who approves as its owner
+    comment: str | None = None
+
+
+class GateIn(BaseModel):
+    decision: str                        # approve | reject
     comment: str | None = None
 
 
@@ -160,6 +167,53 @@ class Registry:
         mine = self.roles_of(c, user, change)
         return [r for r in change["required_approvals"] if r not in done and r in mine]
 
+    # --- model onboarding: a request's run and its gates (onboarding.py) ---
+    def gate_approvers(self, gate: str) -> list[str]:
+        """data.portal.gate_approvers[gate]: the roles that may decide a gate. None: no one."""
+        r = requests.post(f"{self.opa_url}/v1/data/portal/gate_approvers", timeout=5, json={"input": {"gate": gate}})
+        r.raise_for_status()
+        roles = (r.json().get("result") or {})
+        return sorted(roles.get(gate) or []) if isinstance(roles, dict) else []
+
+    def run_of(self, oid: str) -> dict:
+        with self.db.tx() as c:
+            run = c.execute("select * from onboarding_run where id = %s", (oid,)).fetchone()
+            if not run:
+                raise HTTPException(404, f"onboarding {oid} has no run (not approved yet, or unknown)")
+            run["decisions"] = list(c.execute(
+                """select gate, decision, approver, comment, decided_at, applied_at, applied
+                   from onboarding_gate where workflow = %s order by id""", (run["workflow"],)))
+        return run
+
+    def decide_gate(self, user: User, oid: str, gate: str, decision: str, comment: str | None) -> dict:
+        if decision not in ("approve", "reject"):
+            raise HTTPException(422, "decision is approve or reject")
+        roles = self.gate_approvers(gate)
+        if not roles:
+            raise HTTPException(404, f"no gate {gate}")
+        mine = [r for r in roles if ROLE_GROUPS.get(r) in user.groups]
+        with self.db.tx() as c:
+            run = c.execute("select * from onboarding_run where id = %s for update", (oid,)).fetchone()
+            if not run:
+                raise HTTPException(404, f"onboarding {oid} has no run")
+            if run["requester"] == user.name:
+                raise HTTPException(403, "four eyes: nobody decides a gate of their own request")
+            if not mine:
+                raise HTTPException(403, f"gate {gate} is decided by {', '.join(roles)}")
+            if (run["gates"] or {}).get(gate) != "waiting":
+                raise HTTPException(409, f"gate {gate} of {run['workflow']} is not waiting")
+            if c.execute("select 1 from onboarding_gate where workflow = %s and gate = %s",
+                         (run["workflow"], gate)).fetchone():
+                raise HTTPException(409, f"gate {gate} of {run['workflow']} is decided already")
+            c.execute("""insert into onboarding_gate (onboarding_id, workflow, gate, decision, approver, comment)
+                         values (%s, %s, %s, %s, %s, %s)""", (oid, run["workflow"], gate, decision, user.name, comment))
+            c.execute("update onboarding_run set gates = gates || %s, updated_at = now() where id = %s",
+                      (Jsonb({gate: "deciding"}), oid))
+            dbm.audit(c, user.name, f"gate_{decision}", f"onboarding/{oid}/{gate}", None,
+                      {"workflow": run["workflow"], "role": mine[0], "comment": comment})
+            wakeup.notify(c)                                # the publisher applies it once this commits
+        return {"onboarding": oid, "workflow": run["workflow"], "gate": gate, "decision": decision, "as": mine[0]}
+
     # --- changes ---
     def check(self, c, user: User, kind: str, oid: str, op: str,
               body: ChangeIn) -> tuple[dict, str | None, list[str], dict]:
@@ -182,6 +236,11 @@ class Registry:
                 after = drop_gone_keys(before, after)
         if after == before:
             raise HTTPException(422, "the change changes nothing")
+        if kind == "onboarding":
+            if op == "update":
+                raise HTTPException(422, "an onboarding request is fixed once filed: delete it and file another")
+            if after is not None and (errors := onboarding.validate(oid, after)):
+                raise HTTPException(422, {"errors": errors})
         pending = c.execute("select id from change_request where kind = %s and object_id = %s and "
                             "state in ('pending_approval', 'approved', 'publishing')", (kind, oid)).fetchone()
         if pending:
@@ -788,6 +847,14 @@ def create_app(reg: Registry) -> FastAPI:
     def opa_status(report: dict, partition: str | None = None):
         reg.status(report)
         return {}
+
+    @app.get("/onboarding/{oid}/run")
+    def onboarding_run(oid: str, user: User = Depends(current_user)):
+        return reg.run_of(oid)
+
+    @app.post("/onboarding/{oid}/gates/{gate}")
+    def onboarding_gate(oid: str, gate: str, body: GateIn, user: User = Depends(current_user)):
+        return reg.decide_gate(user, oid, gate, body.decision, body.comment)
 
     @app.get("/{collection}")
     def list_records(collection: str, user: User = Depends(current_user)):

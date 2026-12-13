@@ -1,0 +1,239 @@
+"""Model onboarding through the registry (registry/onboarding.py): the request, its run,
+its gates."""
+import pytest
+from fastapi import HTTPException
+
+from registry import api, importer, onboarding
+from registry.auth import User
+from tests.test_bundles import OPA
+from tests.test_flow import ALICE, BOB, DSN, SEC, SEED, world  # noqa: F401 (the fixture)
+
+DEV = User("dev", set())                                   # signed in, no group
+REV = "7ae557604adf67be50417f59c2c2f167def9a775"
+SPEC = {"parameters": {"hf-repo": "Qwen/Qwen2.5-0.5B-Instruct", "hf-revision": REV, "baseline-class": "xs"}}
+
+
+def test_a_request_is_a_repo_a_commit_and_workflow_parameters():
+    assert onboarding.validate("qwen-small", SPEC) == []
+    assert onboarding.validate("Qwen_Small", SPEC) == ["the id must be a DNS label of at most 40 characters"]
+    assert onboarding.validate("q", {"parameters": {"hf-repo": "nope", "hf-revision": "main"}}) == [
+        "parameters.hf-repo: the Hugging Face repository, org/name",
+        "parameters.hf-revision: the repository's commit, 40 hex digits"]
+    assert onboarding.validate("q", {"parameters": {**SPEC["parameters"], "Bad": "x", "n": 1}}) == [
+        "parameters: 'Bad' is not a workflow parameter name", "parameters.n: must be a string of at most 4096 characters"]
+    assert onboarding.validate("q", {**SPEC, "extra": 1}) == ["the spec has parameters and an optional note, nothing else"]
+
+
+def test_the_workflow_comes_from_the_template_with_the_requests_parameters():
+    m = onboarding.manifest("qwen-small", 7, SPEC, "model-onboarding", "dev@example.com")
+    assert m["metadata"]["name"] == "onboard-qwen-small-7"
+    assert m["metadata"]["labels"] == {"registry.mini-platform/onboarding": "qwen-small",
+                                       "registry.mini-platform/requester": "dev.example.com"}
+    assert m["spec"] == {"workflowTemplateRef": {"name": "model-onboarding"}, "arguments": {"parameters": [
+        {"name": "baseline-class", "value": "xs"}, {"name": "hf-repo", "value": "Qwen/Qwen2.5-0.5B-Instruct"},
+        {"name": "hf-revision", "value": REV}]}}
+
+
+def wf(security=None, prod=None, phase="Running"):
+    """A workflow as Argo reports it: a human-gate node per gate reached, with its wait
+    and check nodes (phases: None = not reached)."""
+    nodes = {}
+    for gate, phases in (("security", security), ("prod", prod)):
+        if phases is None:
+            continue
+        wait, check = phases
+        g = f"g-{gate}"
+        nodes[g] = {"id": g, "templateName": "human-gate", "inputs": {"parameters": [{"name": "gate", "value": gate}]}}
+        nodes[f"{g}-w"] = {"id": f"{g}-w", "displayName": "wait", "boundaryID": g, "phase": wait}
+        if check:
+            nodes[f"{g}-c"] = {"id": f"{g}-c", "displayName": "check", "boundaryID": g, "phase": check}
+    return {"status": {"phase": phase, "nodes": nodes}}
+
+
+def test_a_runs_gates_are_read_from_its_nodes():
+    assert onboarding.status(wf()) == {"phase": "Running", "message": "", "gates": {}}
+    assert onboarding.status(wf(security=("Running", None)))["gates"] == {"security": "waiting"}
+    assert onboarding.status(wf(security=("Succeeded", None)))["gates"] == {"security": "deciding"}
+    st = onboarding.status(wf(security=("Succeeded", "Succeeded"), prod=("Succeeded", "Failed"), phase="Failed"))
+    assert st == {"phase": "Failed", "message": "", "gates": {"security": "approved", "prod": "rejected"}}
+    assert onboarding.waiting_node(wf(security=("Running", None)), "security") == "g-security-w"
+    assert onboarding.waiting_node(wf(security=("Succeeded", None)), "security") is None
+
+
+class FakeKube:
+    ns = "model-onboarding"
+
+    def __init__(self):
+        self.workflows, self.decided, self.stopped = {}, [], []
+
+    def submit(self, body):
+        self.workflows.setdefault(body["metadata"]["name"], {**body, **wf()})
+
+    def get(self, name):
+        return self.workflows.get(name)
+
+    def stop(self, name):
+        self.stopped.append(name)
+
+    def decide(self, name, gate, decision, approver, comment):
+        node = onboarding.waiting_node(self.workflows[name], gate)
+        if not node:
+            return False
+        self.decided.append((name, gate, decision, approver, comment))
+        self.workflows[name]["status"]["nodes"][node]["phase"] = "Succeeded"
+        return True
+
+
+@pytest.mark.skipif(not DSN, reason="TEST_DATABASE_URL not set")
+def test_a_request_runs_the_pipeline_and_its_gates_are_decided_in_the_registry(world):  # noqa: F811
+    db, store, reg, pub, roles = world["db"], world["store"], world["reg"], world["pub"], world["roles"]
+    importer.run(db, store, world["signer"], world["renderer"], "platform-admins", SEED, "seed", opa=OPA)
+
+    # anyone may ask (portal.rego says so: the mock answers what it would)
+    roles["value"] = ["platform", "security"]
+    with pytest.raises(HTTPException) as e:
+        reg.submit(DEV, "onboarding", "qwen-small", "create", api.ChangeIn(spec={"parameters": {"hf-repo": "x"}}))
+    assert e.value.status_code == 422
+    ch = reg.submit(DEV, "onboarding", "qwen-small", "create", api.ChangeIn(spec=SPEC))
+    assert ch["required_approvals"] == ["platform", "security"]
+    reg.decide(ALICE, ch["id"], "approve", None)
+    assert reg.decide(SEC, ch["id"], "approve", None)["state"] == "approved"
+    rev = pub.publish_once()
+    reg.status({"labels": {"id": "opa-1"}, "bundles": {"gateway-projects": {"active_revision": rev}}})
+
+    kube = FakeKube()
+    with pytest.raises(HTTPException) as e:                          # no run before the publisher submits it
+        reg.run_of("qwen-small")
+    assert e.value.status_code == 404
+    assert onboarding.step(db, kube) == 1
+    name = f"onboard-qwen-small-{ch['id']}"
+    assert list(kube.workflows) == [name]
+    assert onboarding.step(db, kube) == 0                            # submitted once
+    assert reg.run_of("qwen-small")["requester"] == "dev"
+
+    # an update is refused: a request is fixed once filed
+    with pytest.raises(HTTPException) as e:
+        reg.submit(ALICE, "onboarding", "qwen-small", "update", api.ChangeIn(spec={"note": "x"}))
+    assert e.value.status_code == 422
+
+    # the run reaches the security gate
+    kube.workflows[name].update(wf(security=("Running", None)))
+    onboarding.step(db, kube)
+    assert reg.run_of("qwen-small")["gates"] == {"security": "waiting"}
+    roles["value"] = {"security": ["security"], "prod": ["platform"]}
+    for user, code in ((User("dev", {"security-reviewers"}), 403),   # four eyes: not the requester
+                       (ALICE, 403)):                                 # not security
+        with pytest.raises(HTTPException) as e:
+            reg.decide_gate(user, "qwen-small", "security", "approve", None)
+        assert e.value.status_code == code
+    with pytest.raises(HTTPException) as e:                          # prod isn't waiting
+        reg.decide_gate(BOB, "qwen-small", "prod", "approve", None)
+    assert e.value.status_code == 409
+    assert reg.decide_gate(SEC, "qwen-small", "security", "approve", "scan clean")["as"] == "security"
+    with pytest.raises(HTTPException) as e:                          # decided once
+        reg.decide_gate(SEC, "qwen-small", "security", "approve", None)
+    assert e.value.status_code == 409
+    onboarding.step(db, kube)
+    assert kube.decided == [(name, "security", "approve", "sec", "scan clean")]
+    run = reg.run_of("qwen-small")
+    assert run["decisions"][0]["applied"] is True and run["gates"] == {"security": "deciding"}
+
+    # the run succeeds with a release: its catalog change is filed once, in the requester's name
+    filed = []
+    release = {"catalog": "qwen-small", "deployment": "model-prod/q-1", "servedModel": "Qwen/Q@abc", "transaction": name}
+    kube.workflows[name]["status"].update(phase="Succeeded", outputs={"parameters": [
+        {"name": "catalog-change", "value": __import__("json").dumps(release)}]})
+
+    def file_catalog(run, op, model, spec):
+        filed.append((run["requester"], op, model, spec["auto"]))
+        return 99
+    onboarding.step(db, kube, file_catalog)
+    onboarding.step(db, kube, file_catalog)
+    assert filed == [("dev", "create", "qwen-small", False)]
+    assert reg.run_of("qwen-small")["catalog_change_id"] == 99
+
+    # withdrawing the request stops its run
+    roles["value"] = ["platform"]
+    d = reg.submit(ALICE, "onboarding", "qwen-small", "delete", api.ChangeIn())
+    assert reg.decide(BOB, d["id"], "approve", None)["state"] == "approved"
+    rev = pub.publish_once()
+    reg.status({"labels": {"id": "opa-1"}, "bundles": {"gateway-projects": {"active_revision": rev}}})
+    onboarding.step(db, kube)
+    assert reg.run_of("qwen-small")["phase"] == "Succeeded" and kube.stopped == []   # a finished run stays as it ended
+
+    # a request withdrawn while its run goes on: the run is stopped
+    roles["value"] = ["platform", "security"]
+    two = reg.submit(DEV, "onboarding", "qwen-two", "create", api.ChangeIn(spec=SPEC))
+    reg.decide(ALICE, two["id"], "approve", None)
+    reg.decide(SEC, two["id"], "approve", None)
+    rev = pub.publish_once()
+    reg.status({"labels": {"id": "opa-1"}, "bundles": {"gateway-projects": {"active_revision": rev}}})
+    onboarding.step(db, kube)
+    roles["value"] = ["platform"]
+    d = reg.submit(ALICE, "onboarding", "qwen-two", "delete", api.ChangeIn())
+    reg.decide(BOB, d["id"], "approve", None)
+    rev = pub.publish_once()
+    reg.status({"labels": {"id": "opa-1"}, "bundles": {"gateway-projects": {"active_revision": rev}}})
+    onboarding.step(db, kube)
+    assert kube.stopped == [f"onboard-qwen-two-{two['id']}"] and reg.run_of("qwen-two")["phase"] == "Withdrawn"
+
+
+def test_a_gate_is_recorded_and_resumed_as_the_approval_sensor(tmp_path, monkeypatch):
+    (tmp_path / "token").write_text("t")
+    (tmp_path / "ca.crt").write_text("")
+    calls = []
+    waiting = wf(security=("Running", None))
+
+    class Resp:
+        def __init__(self, code, body=None):
+            self.status_code, self.body = code, body
+
+        def raise_for_status(self):
+            if self.status_code >= 400:
+                raise RuntimeError(self.status_code)
+
+        def json(self):
+            return self.body
+
+    def request(method, url, headers=None, json=None, **kw):
+        calls.append((method, url.split("/namespaces/")[1], headers.get("Impersonate-User"), json))
+        if method == "GET":
+            return Resp(200, waiting)
+        if method == "POST" and "configmaps" in url:
+            return Resp(409)                                 # a record from an earlier try
+        return Resp(200, {})
+
+    monkeypatch.setattr(onboarding.requests, "request", request)
+    kube = onboarding.Kube("model-onboarding", sa=tmp_path, api="https://k")
+    assert kube.decide("onboard-q-7", "security", "reject", "sec", "licence")
+    approver = "system:serviceaccount:model-onboarding:onboarding-approver"
+    (get, post, put, patch) = calls
+    assert get[:3] == ("GET", "model-onboarding/workflows/onboard-q-7", None)        # reading: its own identity
+    assert post[:3] == ("POST", "model-onboarding/configmaps", approver)
+    assert put[:3] == ("PUT", "model-onboarding/configmaps/approval-onboard-q-7-security", approver)
+    assert {k: v for k, v in put[3]["data"].items() if k != "timestamp"} == {
+        "decision": "rejected", "approver": "sec", "comment": "licence"}
+    assert patch[:3] == ("PATCH", "model-onboarding/workflows/onboard-q-7", approver)
+    assert patch[3]["status"]["nodes"]["g-security-w"]["phase"] == "Succeeded"
+
+    # a gate no longer waiting: nothing is written
+    calls.clear()
+    waiting = wf(security=("Succeeded", "Succeeded"))
+    assert kube.decide("onboard-q-7", "security", "approve", "sec", "") is False
+    assert [c[0] for c in calls] == ["GET"]
+
+
+def test_a_release_becomes_a_catalog_change():
+    out = {"status": {"phase": "Succeeded", "outputs": {"parameters": [{"name": "catalog-change", "value":
+           '{"catalog": "qwen-small", "deployment": "model-prod/q-1", "servedModel": "Qwen/Q@abc", "transaction": "wf"}'}]}}}
+    cc = onboarding.catalog_change(out)
+    assert cc["deployment"] == "model-prod/q-1"
+    assert onboarding.catalog_change({"status": {"outputs": {"parameters": [{"name": "catalog-change", "value": "{"}]}}}) is None
+    # a new name: an on-prem KServe model, left out of auto
+    assert onboarding.catalog_spec(cc, None) == ("create", {
+        "placement": "onprem", "provider": "KServe", "price": {"input": 0, "output": 0}, "auto": False,
+        "deployment": "model-prod/q-1", "servedModel": "Qwen/Q@abc"})
+    # a model the catalog has: only the release fields; none if it points there already
+    old = {"placement": "onprem", "provider": "KServe", "deployment": "model-prod/q-0", "servedModel": "Qwen/Q@old"}
+    assert onboarding.catalog_spec(cc, old) == ("update", {"deployment": "model-prod/q-1", "servedModel": "Qwen/Q@abc"})
+    assert onboarding.catalog_spec(cc, {**old, "deployment": "model-prod/q-1", "servedModel": "Qwen/Q@abc"}) is None

@@ -169,3 +169,26 @@ test_moving_an_agent_to_a_level_with_more_risks_needs_security if {
 		with data.registry.settings.autonomy as {"read-only": ["read"], "supervised": ["read"], "autonomous": ["read", "write"]}
 	c == {"project_owner", "security"}
 }
+
+run := {"parameters": {"hf-repo": "Qwen/Qwen2.5-0.5B-Instruct", "hf-revision": "7ae557604adf67be50417f59c2c2f167def9a775"}}
+
+test_an_onboarding_run_needs_platform_and_security if {
+	roles("onboarding", "create", null, run) == {"platform", "security"}
+	roles("onboarding", "delete", run, null) == {"platform"}
+}
+
+test_anyone_signed_in_may_ask_for_an_onboarding_run if {
+	c := {"kind": "onboarding", "object_id": "qwen", "op": "create", "before": null, "after": run}
+	portal.may_submit with input as {"change": c, "requester": "dev", "groups": []}
+
+	# withdrawing one is the platform team's
+	d := {"kind": "onboarding", "object_id": "qwen", "op": "delete", "before": run, "after": null}
+	not portal.may_submit with input as {"change": d, "requester": "dev", "groups": []}
+	portal.may_submit with input as {"change": d, "requester": "a", "groups": ["platform-admins"]}
+}
+
+test_gates_are_decided_by_security_then_the_platform_team if {
+	portal.gate_approvers.security == {"security"}
+	portal.gate_approvers.prod == {"platform"}
+	not "other" in object.keys(portal.gate_approvers)
+}

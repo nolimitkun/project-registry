@@ -74,6 +74,7 @@
     <button data-view="agents">Agents</button>
     <button data-view="exceptions">Exceptions</button>
     <button data-view="catalog">Catalog</button>
+    <button data-view="onboarding">Onboarding</button>
     <button data-view="settings">Settings</button>
     <button data-view="changes">Changes</button>
     <button data-view="publications">Publications</button>
@@ -216,6 +217,7 @@ let me = null;
 // Every view has an address (#/changes/82, #/projects/admin, #/usage?project=admin&days=7),
 // so a change can be sent to its approvers, and Back and reload work.
 const views = { inbox: viewInbox, projects: viewProjects, agents: viewAgents, exceptions: viewExceptions, catalog: viewCatalog,
+  onboarding: viewOnboarding,
   settings: viewSettings, changes: viewChanges, publications: viewPublications, usage: viewUsage, status: viewStatus,
   explain: viewExplain, audit: viewAudit };
 function go(path) { const h = "#/" + path; if (location.hash === h) route(); else location.hash = h; }
@@ -852,6 +854,55 @@ async function viewCatalog() {
       el("p", { class: "muted" }, `Targets: ${(settings.targets || []).join(", ")}. A tool the catalog doesn't list is refused for every key.`),
       ["read", "write", "irreversible"].map((r) => toolList(r, (byRisk[r] || []).sort(), r !== "read"))),
     el("section", { class: "panel" }, el("h2", {}, "Serving"), el("p", {}, "Namespaces whose KServe deployments projects with deployments may call: ", chips(settings.servingNamespaces))));
+}
+
+// Model onboarding: a request is a record (approved like any change); once approved the
+// registry runs the pipeline, and its gates are decided here, never by the requester.
+async function viewOnboarding() {
+  const reqs = await api("GET", "/onboarding");
+  const runs = Object.fromEntries(await Promise.all(Object.keys(reqs).map(async (id) =>
+    [id, await api("GET", `/onboarding/${encodeURIComponent(id)}/run`).catch(() => null)])));
+  const gateRow = (id, gate, state) => {
+    if (state !== "waiting") return el("span", { class: "chip" }, `${gate}: ${state}`);
+    const comment = el("input", { placeholder: "comment (the evidence you checked)" });
+    const out = el("span");
+    const decide = (decision) => async () => {
+      try { await api("POST", `/onboarding/${encodeURIComponent(id)}/gates/${gate}`, { decision, comment: comment.value || null }); route(); }
+      catch (e) { out.replaceChildren(el("span", { class: "error" }, e.message)); }
+    };
+    return el("div", { class: "row" }, el("strong", {}, `${gate} gate waiting`), comment,
+      el("button", { class: "action primary", onclick: decide("approve") }, "Approve"),
+      el("button", { class: "action", onclick: decide("reject") }, "Reject"), out);
+  };
+  const rows = Object.entries(reqs).map(([id, spec]) => {
+    const run = runs[id], p = spec.parameters || {};
+    return el("tr", {},
+      el("td", {}, el("strong", {}, id)), el("td", {}, el("code", {}, p["hf-repo"] || ""), " ", el("code", { title: p["hf-revision"] }, (p["hf-revision"] || "").slice(0, 10))),
+      el("td", {}, run ? [el("code", {}, run.workflow), " ", el("span", { class: "chip" }, run.phase), run.message ? el("div", { class: "muted" }, run.message) : ""] : muted("waiting for approval")),
+      el("td", {}, run ? Object.entries(run.gates || {}).map(([g, s]) => gateRow(id, g, s)) : ""),
+      el("td", {}, proposal("onboarding", id, "delete", () => ({}), "Withdraw")));
+  });
+  const id = el("input", { placeholder: "qwen-small" }), repo = el("input", { placeholder: "Qwen/Qwen2.5-0.5B-Instruct" });
+  const rev = el("input", { placeholder: "the repository's 40-character commit" }), note = el("input", { placeholder: "why" });
+  const extra = el("textarea", { rows: 5, placeholder: "other workflow parameters, one name=value per line\nbaseline-class=xs\ngpu-profile=rtx5090x1" });
+  const body = () => {
+    const parameters = { "hf-repo": repo.value.trim(), "hf-revision": rev.value.trim() };
+    for (const line of extra.value.split("\n").map((l) => l.trim()).filter(Boolean)) {
+      const i = line.indexOf("="); if (i < 1) throw new Error(`not name=value: ${line}`);
+      parameters[line.slice(0, i).trim()] = line.slice(i + 1).trim();
+    }
+    return { spec: { parameters, ...(note.value ? { note: note.value } : {}) } };
+  };
+  const form = el("div", {}, el("div", { class: "row" }, el("label", {}, "Id ", id), el("label", {}, "Repository ", repo), el("label", {}, "Commit ", rev)),
+    el("div", { class: "row" }, el("label", {}, "Note ", note)), extra);
+  const file = el("div");
+  const refresh = () => file.replaceChildren(proposal("onboarding", id.value.trim(), "create", body, "Review request", [repo, rev, note, extra]));
+  id.addEventListener("change", refresh); refresh();
+  show(
+    el("section", { class: "panel" }, el("h2", {}, "Model onboarding"),
+      el("p", { class: "muted" }, "Each request runs the onboarding pipeline once the platform team and security approve it. Its gates are decided here: security by security, prod by the platform team, never by whoever asked."),
+      rows.length ? table(["Request", "Model", "Run", "Gates", ""], rows) : el("p", { class: "muted" }, "No requests.")),
+    el("section", { class: "panel" }, el("h2", {}, "Ask for a model"), form, file));
 }
 
 async function viewStatus() {
