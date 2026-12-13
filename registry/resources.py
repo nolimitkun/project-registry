@@ -33,6 +33,7 @@ import secrets
 import uuid
 
 import yaml
+from psycopg.types.json import Jsonb
 
 log = logging.getLogger("resources")
 
@@ -60,12 +61,15 @@ def wanted(records: dict) -> dict[str, dict]:
 def track(c, want: dict[str, dict], now: dt.datetime) -> list[dict]:
     """Brings project_resource to the records; returns its rows."""
     rows = {(r["project"], r["kind"]): r for r in c.execute("select * from project_resource")}
-    asked = {(pid, k) for pid, res in want.items() for k in res if k in KINDS}
-    for key in asked:
+    asked = {(pid, k): spec or {} for pid, res in want.items() for k, spec in res.items() if k in KINDS}
+    for key, spec in asked.items():
         r = rows.get(key)
         if r is None:
-            c.execute("insert into project_resource (project, kind) values (%s, %s)", key)
+            c.execute("insert into project_resource (project, kind, spec) values (%s, %s, %s)", (*key, Jsonb(spec)))
             log.info("%s %s: new", *key)
+            continue
+        if r["spec"] != spec:                       # kept for its grace period, should the record drop it
+            c.execute("update project_resource set spec = %s where project = %s and kind = %s", (Jsonb(spec), *key))
         elif r["removed_at"] or r["gone_at"]:
             c.execute("update project_resource set removed_at = null, gone_at = null where project = %s and kind = %s",
                       key)
@@ -136,14 +140,16 @@ def write_credentials(kv, mount: str, path: str, rows: list[dict]) -> dict:
 
 # --- 3. the chart ---
 def chart_values(rows: list[dict], records: dict) -> dict:
+    """The chart's projects: each live one's kinds, with the spec its record asks for, or,
+    in the grace period, the last one it asked for (records: unused, kept for callers)."""
     have, lost = live(rows), gone(rows)
+    last = {(r["project"], r["kind"]): r.get("spec") or {} for r in rows}
     projects, removed = [], []
     for project in sorted(have):
         kinds = have[project]
         if not kinds & {"langfuse", "bucket"}:
             continue
-        spec = ((records.get("project") or {}).get(project) or {}).get("resources") or {}
-        quota = (spec.get("bucket") or {}).get("quota_gb", 10)
+        quota = last.get((project, "bucket"), {}).get("quota_gb", 10)
         projects.append({"id": project, "langfuse": "langfuse" in kinds,
                          "bucket": {"name": bucket(project), "quota_gb": quota} if "bucket" in kinds else None})
     for project in sorted(lost):
