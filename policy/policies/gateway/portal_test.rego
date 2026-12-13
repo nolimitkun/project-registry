@@ -108,7 +108,9 @@ test_a_catalog_change_needs_the_platform_team_and_more_for_what_it_widens if {
 	model := {"placement": "onprem", "provider": "KServe", "price": {"input": 0, "output": 0}}
 	roles("model", "update", model, object.union(model, {"price": {"input": 1, "output": 1}})) == {"platform", "cost_owner"}
 	roles("model", "update", model, object.union(model, {"placement": "gcp"})) == {"platform", "security"}
-	roles("model", "create", null, model) == {"platform", "security", "cost_owner"}
+	roles("model", "create", null, model) == {"platform", "security"} # price 0: no spend to decide
+	roles("model", "create", null, object.union(model, {"price": {"input": 0, "output": 2}})) == {"platform", "security", "cost_owner"}
+	roles("model", "update", model, object.union(model, {"price": {"input": 0, "output": 2}})) == {"platform", "cost_owner"}
 	roles("model", "delete", model, null) == {"platform"}
 	roles("google_api", "create", null, {"placement": "gcp", "host": "x.googleapis.com"}) == {"platform", "security"}
 	roles("tool", "update", {"risk": "write"}, {"risk": "read"}) == {"platform", "security"}

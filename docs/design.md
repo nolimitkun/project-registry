@@ -546,7 +546,9 @@ mends a hand edit), a row in the publisher's health, and a portal tab.
   with its release (the pipeline's `catalog-change` output), which the publisher files
   as a catalog change in the requester's name: the release fields of a model the
   catalog has, or a new KServe on-prem model at price 0 with `auto: false`, so whether
-  `auto` may pick it stays a decision of its own. A restore from a snapshot brings
+  `auto` may pick it stays a decision of its own. A new model at price 0 needs no cost
+  owner (it can't raise any project's spend), so the release needs the platform team
+  and security, whoever asked; a price set later is the cost owners' to decide. A restore from a snapshot brings
   the requests back but no runs: nothing is submitted again.
 
 ### Rotating the signing key
