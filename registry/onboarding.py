@@ -126,6 +126,16 @@ def status(wf: dict) -> dict:
     return {"phase": st.get("phase") or "Pending", "message": st.get("message") or "", "gates": gates}
 
 
+def page_slug(spec: dict) -> str | None:
+    """Where the pipeline's publish-model-page step puts a request's model page:
+    model-pages/<slug>/, slug(f"{hf-repo}-{hf-revision[:12]}") as its publish_model_page.py
+    makes it. Not the workflow's model-slug output, a Kubernetes name."""
+    p = (spec or {}).get("parameters") or {}
+    if not p.get("hf-repo") or not p.get("hf-revision"):
+        return None
+    return re.sub(r"[^a-zA-Z0-9._-]+", "--", f"{p['hf-repo']}-{p['hf-revision'][:12]}").strip("-").lower()
+
+
 def output(wf: dict, name: str) -> str | None:
     """One of the run's global outputs, if set."""
     for p in ((wf.get("status") or {}).get("outputs") or {}).get("parameters") or []:
@@ -279,22 +289,17 @@ def step(db, kube: Kube, file_catalog=None) -> int:
             with db.tx() as c:
                 c.execute("update onboarding_run set phase = %s, message = %s, gates = %s, updated_at = now() "
                           "where id = %s", (st["phase"], st["message"], Jsonb(st["gates"]), oid))
-        slug = output(wf, "model-slug") if wf else None
-        if slug and slug != run.get("model_slug"):       # kept: the workflow may be cleaned up
-            with db.tx() as c:
-                c.execute("update onboarding_run set model_slug = %s where id = %s", (slug, oid))
         cc = catalog_change(wf) if wf and st["phase"] == "Succeeded" else None
         if cc:                                          # kept: the workflow may be gone by a refiling
             with db.tx() as c:
                 c.execute("update onboarding_run set release = %s where id = %s", (Jsonb(cc), oid))
-    with db.tx() as c:                                  # a finished run never read for its slug (one
-        old = list(c.execute("select id, workflow from onboarding_run "   # from before it was kept): once;
-                             "where model_slug is null and phase = any(%s)", (sorted(FINAL),)))  # '' = none
-    for run in old:
-        wf = kube.get(run["workflow"])
-        with db.tx() as c:
-            c.execute("update onboarding_run set model_slug = %s where id = %s",
-                      ((output(wf, "model-slug") if wf else None) or "", run["id"]))
+    # Where each run's model page is, from its request; kept on the run, as the request
+    # may be withdrawn while the run's page stays.
+    with db.tx() as c:
+        for r in c.execute("select id, model_slug from onboarding_run").fetchall():
+            slug = page_slug(requests_[r["id"]]) if r["id"] in requests_ else None
+            if slug and slug != r["model_slug"]:
+                c.execute("update onboarding_run set model_slug = %s where id = %s", (slug, r["id"]))
     if file_catalog:
         with db.tx() as c:                              # a release to file: a run's first, or one asked for again
             todo = list(c.execute("select * from onboarding_run where phase = 'Succeeded' and catalog_change_id is null"))
