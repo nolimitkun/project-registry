@@ -80,6 +80,8 @@ alter table onboarding_run add column if not exists catalog_change_id bigint;
 alter table onboarding_run add column if not exists catalog_error text;
 -- a successful run's release (its catalog-change output), kept so it can be filed again
 alter table onboarding_run add column if not exists release jsonb;
+-- the run's model slug (its model-slug output): where its model page is (modelpages.py)
+alter table onboarding_run add column if not exists model_slug text;
 -- a gate decided in the registry; the publisher applies it (applied: the gate still waited)
 -- a project's resources (resources.py): one row per project and kind (langfuse, bucket,
 -- groups). removed_at: the record no longer asks for it (its grace period runs);

@@ -126,16 +126,24 @@ def status(wf: dict) -> dict:
     return {"phase": st.get("phase") or "Pending", "message": st.get("message") or "", "gates": gates}
 
 
+def output(wf: dict, name: str) -> str | None:
+    """One of the run's global outputs, if set."""
+    for p in ((wf.get("status") or {}).get("outputs") or {}).get("parameters") or []:
+        if p.get("name") == name and p.get("value"):
+            return p["value"]
+    return None
+
+
 def catalog_change(wf: dict) -> dict | None:
     """The run's release for the catalog (its global output catalog-change), if any."""
-    for p in ((wf.get("status") or {}).get("outputs") or {}).get("parameters") or []:
-        if p.get("name") == "catalog-change" and p.get("value"):
-            try:
-                cc = json.loads(p["value"])
-            except ValueError:
-                return None
-            return cc if isinstance(cc, dict) and cc.get("catalog") and cc.get("deployment") else None
-    return None
+    value = output(wf, "catalog-change")
+    if value is None:
+        return None
+    try:
+        cc = json.loads(value)
+    except ValueError:
+        return None
+    return cc if isinstance(cc, dict) and cc.get("catalog") and cc.get("deployment") else None
 
 
 def catalog_spec(cc: dict, existing: dict | None) -> tuple[str, dict] | None:
@@ -271,6 +279,10 @@ def step(db, kube: Kube, file_catalog=None) -> int:
             with db.tx() as c:
                 c.execute("update onboarding_run set phase = %s, message = %s, gates = %s, updated_at = now() "
                           "where id = %s", (st["phase"], st["message"], Jsonb(st["gates"]), oid))
+        slug = output(wf, "model-slug") if wf else None
+        if slug and slug != run.get("model_slug"):       # kept: the workflow may be cleaned up
+            with db.tx() as c:
+                c.execute("update onboarding_run set model_slug = %s where id = %s", (slug, oid))
         cc = catalog_change(wf) if wf and st["phase"] == "Succeeded" else None
         if cc:                                          # kept: the workflow may be gone by a refiling
             with db.tx() as c:

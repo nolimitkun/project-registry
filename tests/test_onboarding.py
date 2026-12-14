@@ -3,7 +3,7 @@ its gates."""
 import pytest
 from fastapi import HTTPException
 
-from registry import api, importer, onboarding
+from registry import api, importer, modelpages, onboarding
 from registry.auth import User
 from tests.test_bundles import OPA
 from tests.test_flow import ALICE, BOB, DSN, SEC, SEED, world  # noqa: F401 (the fixture)
@@ -85,6 +85,22 @@ class FakeKube:
 
 
 @pytest.mark.skipif(not DSN, reason="TEST_DATABASE_URL not set")
+class FakeS3:
+    """get_object as boto3's: a missing key raises NoSuchKey; refuse: AccessDenied."""
+    class NoSuchKey(Exception):
+        pass
+
+    def __init__(self, objects):
+        self.objects, self.refuse = dict(objects), False
+
+    def get_object(self, Bucket, Key):
+        if self.refuse:
+            raise PermissionError("AccessDenied")
+        if f"{Bucket}/{Key}" not in self.objects:
+            raise self.NoSuchKey(Key)
+        return {"Body": __import__("io").BytesIO(self.objects[f"{Bucket}/{Key}"])}
+
+
 def test_a_request_runs_the_pipeline_and_its_gates_are_decided_in_the_registry(world):  # noqa: F811
     db, store, reg, pub, roles = world["db"], world["store"], world["reg"], world["pub"], world["roles"]
     importer.run(db, store, world["signer"], world["renderer"], "platform-admins", SEED, "seed", opa=OPA)
@@ -142,7 +158,8 @@ def test_a_request_runs_the_pipeline_and_its_gates_are_decided_in_the_registry(w
     filed = []
     release = {"catalog": "qwen-small", "deployment": "model-prod/q-1", "servedModel": "Qwen/Q@abc", "transaction": name}
     kube.workflows[name]["status"].update(phase="Succeeded", outputs={"parameters": [
-        {"name": "catalog-change", "value": __import__("json").dumps(release)}]})
+        {"name": "catalog-change", "value": __import__("json").dumps(release)},
+        {"name": "model-slug", "value": "qwen--qwen2.5-0.5b-instruct-7ae557604adf"}]})
 
     def file_catalog(run, op, model, spec):
         filed.append((run["requester"], op, model, spec["auto"]))
@@ -180,6 +197,35 @@ def test_a_request_runs_the_pipeline_and_its_gates_are_decided_in_the_registry(w
     reg.withdraw(ALICE, real[1], None)                                 # withdrawn: stays so until asked again
     onboarding.step(db, kube, file_real)
     assert len(real) == 2
+
+    # its model page: the pipeline's index.json for the run's model slug, by run or by model
+    with pytest.raises(HTTPException) as e:
+        reg.page_of_run("qwen-small")
+    assert e.value.status_code == 404                                  # no page store configured
+    s3 = FakeS3({"model-onboarding/model-pages/qwen--qwen2.5-0.5b-instruct-7ae557604adf/index.json":
+                 b'{"model_id": "Qwen/Qwen2.5-0.5B-Instruct@7ae5576", "runs": [{"workflow": "w"}]}'})
+    reg.model_pages = modelpages.ModelPages(s3, "model-onboarding")
+    run = reg.run_of("qwen-small")
+    assert run["model_slug"] == "qwen--qwen2.5-0.5b-instruct-7ae557604adf" and run["has_page"] is True
+    page = reg.page_of_run("qwen-small")
+    assert page["runs"] == [{"workflow": "w"}] and page["model_slug"] == run["model_slug"]
+    assert reg.page_of_model("qwen-small")["onboarding"] == "qwen-small"
+    for missing in (lambda: reg.page_of_model("deepseek-v4-pro"), lambda: reg.page_of_run("nope")):
+        with pytest.raises(HTTPException) as e:
+            missing()
+        assert e.value.status_code == 404
+    s3.objects.clear()
+    assert reg.page_of_run("qwen-small")["runs"] == [{"workflow": "w"}]   # kept a minute
+    reg.model_pages = modelpages.ModelPages(s3, "model-onboarding")
+    with pytest.raises(HTTPException) as e:
+        reg.page_of_run("qwen-small")
+    assert e.value.status_code == 404                                  # not published (yet)
+    s3.refuse = True
+    reg.model_pages = modelpages.ModelPages(s3, "model-onboarding")
+    with pytest.raises(HTTPException) as e:
+        reg.page_of_run("qwen-small")
+    assert e.value.status_code == 503
+    reg.model_pages = None
 
     # withdrawing the request stops its run
     roles["value"] = ["platform"]
