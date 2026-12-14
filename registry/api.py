@@ -211,14 +211,21 @@ class Registry:
         return self._page(self.run_of(oid).get("model_slug"), f"onboarding {oid}")
 
     def page_of_model(self, model: str) -> dict:
-        """The model page of a catalog model: the latest successful run released as it."""
+        """The model page of a catalog model: the page of what it serves (its servedModel,
+        <hf-repo>@<hf-revision>), whether a registry run or submit.sh onboarded it; with
+        the registry's run that released it, if one did."""
         with self.db.tx() as c:
-            row = c.execute("""select id, model_slug from onboarding_run
-                               where phase = 'Succeeded' and release->>'catalog' = %s
-                               order by updated_at desc limit 1""", (model,)).fetchone()
-        if not row:
-            raise HTTPException(404, f"model {model} wasn't released by an onboarding run")
-        return {"onboarding": row["id"], **self._page(row["model_slug"], f"model {model}")}
+            rec = c.execute("select spec from resource where kind = 'model' and id = %s", (model,)).fetchone()
+            if not rec:
+                raise HTTPException(404, f"no model {model} in the catalog")
+            served = rec["spec"].get("servedModel")
+            run = c.execute("""select id from onboarding_run
+                               where phase = 'Succeeded' and release->>'servedModel' = %s
+                               order by updated_at desc limit 1""", (served,)).fetchone() if served else None
+        slug = onboarding.served_page_slug(served)
+        if slug is None:
+            raise HTTPException(404, f"model {model} isn't served from an onboarded model (no <repo>@<revision>)")
+        return {"onboarding": run["id"] if run else None, **self._page(slug, f"model {model}")}
 
     def refile_release(self, user: User, oid: str, comment: str | None) -> dict:
         """Asks for a run's release to be filed again, once the catalog change it filed was

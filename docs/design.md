@@ -558,7 +558,9 @@ mends a hand edit), a row in the publisher's health, and a portal tab.
   lifecycle events), shows in the portal: the registry works out where the pipeline
   puts it from the request's repository and commit, as `publish_model_page.py` does
   (not the run's `model-slug` output, a Kubernetes name), and reads
-  `model-pages/<slug>/index.json` from the pipeline's bucket
+  `model-pages/<slug>/index.json` from the pipeline's bucket; a catalog model's page
+  is that of what it serves (its `servedModel`, `<repo>@<commit>`), so models onboarded
+  with `submit.sh` before the registry ran onboardings have theirs too
   (`MODEL_PAGES_BUCKET`), read only (`GET /onboarding/{id}/page`, or by catalog model,
   `GET /models/{id}/page`). A restore from a snapshot brings
   the requests back but no runs: nothing is submitted again.
