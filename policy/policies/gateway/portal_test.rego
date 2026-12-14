@@ -204,6 +204,14 @@ test_project_resources_need_the_platform_team_to_add if {
 	roles("project", "update", more, object.union(more, {"resources": {"langfuse": {}, "bucket": {"quota_gb": 5}}})) == {"project_owner"}
 	roles("project", "update", more, project) == {"project_owner"}
 
+	# a grant on another bucket, or a wider one, is the platform team's; narrowing it the owner's
+	gr := object.union(more, {"resources": {"langfuse": {}, "bucket": {"quota_gb": 20, "grants": {"models": "read"}}}})
+	roles("project", "update", more, gr) == {"project_owner", "platform"}
+	wider := object.union(more, {"resources": {"langfuse": {}, "bucket": {"quota_gb": 20, "grants": {"models": "write"}}}})
+	roles("project", "update", gr, wider) == {"project_owner", "platform"}
+	roles("project", "update", wider, gr) == {"project_owner"}
+	roles("project", "update", gr, more) == {"project_owner"}
+
 	# the groups' members are the owner's to change
 	g := object.union(project, {"resources": {"groups": {"owners": ["a"]}}})
 	roles("project", "update", g, object.union(g, {"resources": {"groups": {"owners": ["a", "b"]}}})) == {"project_owner"}

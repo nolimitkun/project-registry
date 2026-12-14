@@ -2,7 +2,10 @@
 
     resources:
       langfuse: {}              a Langfuse project with the project's id, one API key pair
-      bucket: {quota_gb: 10}    MinIO bucket project-<id>, a read-write and a read-only account
+      bucket: {quota_gb: 10, grants: {models: write}}
+                                MinIO bucket project-<id>, a read-write and a read-only account;
+                                grants: what the read-write account may also do in the
+                                platform's other buckets (read, write: never delete, readwrite)
       groups: {owners: [..], members: [..]}
                                 Keycloak groups project-<id>-owners and project-<id>-members
 
@@ -149,9 +152,12 @@ def chart_values(rows: list[dict], records: dict) -> dict:
         kinds = have[project]
         if not kinds & {"langfuse", "bucket"}:
             continue
-        quota = last.get((project, "bucket"), {}).get("quota_gb", 10)
+        spec = last.get((project, "bucket"), {})
+        b = {"name": bucket(project), "quota_gb": spec.get("quota_gb", 10)}
+        if spec.get("grants"):
+            b["grants"] = dict(sorted(spec["grants"].items()))
         projects.append({"id": project, "langfuse": "langfuse" in kinds,
-                         "bucket": {"name": bucket(project), "quota_gb": quota} if "bucket" in kinds else None})
+                         "bucket": b if "bucket" in kinds else None})
     for project in sorted(lost):
         kinds = lost[project]
         if kinds & {"langfuse", "bucket"}:

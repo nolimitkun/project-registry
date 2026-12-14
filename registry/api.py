@@ -180,6 +180,12 @@ class Registry:
         roles = (r.json().get("result") or {})
         return sorted(roles.get(gate) or []) if isinstance(roles, dict) else []
 
+    def pipeline(self) -> dict:
+        """The onboarding template and the pipeline commit it runs, as the publisher last read it."""
+        with self.db.tx() as c:
+            row = c.execute("select template, commit, checked_at from onboarding_pipeline order by template limit 1").fetchone()
+        return row or {"template": onboarding.TEMPLATE, "commit": None, "checked_at": None}
+
     def run_of(self, oid: str) -> dict:
         with self.db.tx() as c:
             run = c.execute("select * from onboarding_run where id = %s", (oid,)).fetchone()
@@ -923,6 +929,10 @@ def create_app(reg: Registry) -> FastAPI:
     def opa_status(report: dict, partition: str | None = None):
         reg.status(report)
         return {}
+
+    @app.get("/onboarding/pipeline")
+    def onboarding_pipeline(user: User = Depends(current_user)):
+        return reg.pipeline()
 
     @app.get("/onboarding/{oid}/run")
     def onboarding_run(oid: str, user: User = Depends(current_user)):

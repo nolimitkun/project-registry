@@ -82,6 +82,11 @@ alter table onboarding_run add column if not exists catalog_error text;
 alter table onboarding_run add column if not exists release jsonb;
 -- where the run's model page is, model-pages/<slug>/ (onboarding.page_slug, modelpages.py)
 alter table onboarding_run add column if not exists model_slug text;
+-- the pipeline commit the run's template was rendered from (its pipeline-commit annotation)
+alter table onboarding_run add column if not exists pipeline_commit text;
+-- the pipeline commit the template runs now, as the publisher last read it
+create table if not exists onboarding_pipeline (
+  template text primary key, commit text, checked_at timestamptz not null default now());
 -- a gate decided in the registry; the publisher applies it (applied: the gate still waited)
 -- a project's resources (resources.py): one row per project and kind (langfuse, bucket,
 -- groups). removed_at: the record no longer asks for it (its grace period runs);

@@ -32,6 +32,44 @@ def test_the_workflow_comes_from_the_template_with_the_requests_parameters():
     assert m["spec"] == {"workflowTemplateRef": {"name": "model-onboarding"}, "arguments": {"parameters": [
         {"name": "baseline-class", "value": "xs"}, {"name": "hf-repo", "value": "Qwen/Qwen2.5-0.5B-Instruct"},
         {"name": "hf-revision", "value": REV}]}}
+    assert "annotations" not in m["metadata"]                       # the template didn't say
+    m = onboarding.manifest("qwen-small", 7, SPEC, "model-onboarding", "dev", "c0ffee")
+    assert m["metadata"]["annotations"] == {onboarding.COMMIT_ANNOTATION: "c0ffee"}
+
+
+def test_the_pipeline_commit_is_the_templates_annotation(tmp_path, monkeypatch):
+    (tmp_path / "token").write_text("t")
+    (tmp_path / "ca.crt").write_text("")
+    answer = {}
+
+    class Resp:
+        def __init__(self, code, body=None):
+            self.status_code, self.body = code, body
+
+        def raise_for_status(self):
+            if self.status_code >= 400:
+                raise RuntimeError(self.status_code)
+
+        def json(self):
+            return self.body
+
+    def request(method, url, headers=None, **kw):
+        assert (method, url) == ("GET", "https://k/apis/argoproj.io/v1alpha1/namespaces/model-onboarding/"
+                                        "workflowtemplates/model-onboarding")
+        return Resp(*answer["r"])
+
+    monkeypatch.setattr(onboarding.requests, "request", request)
+    kube = onboarding.Kube("model-onboarding", sa=tmp_path, api="https://k")
+    answer["r"] = (200, {"metadata": {"annotations": {onboarding.COMMIT_ANNOTATION: "abc123"}}})
+    assert kube.pipeline_commit() == "abc123"
+    answer["r"] = (200, {"metadata": {}})
+    assert kube.pipeline_commit() is None
+    for code in (403, 404):                                          # no right to read it, or no template
+        answer["r"] = (code, None)
+        assert kube.pipeline_commit() is None
+    answer["r"] = (500, None)
+    with pytest.raises(RuntimeError):
+        kube.pipeline_commit()
 
 
 def wf(security=None, prod=None, phase="Running"):
@@ -65,6 +103,10 @@ class FakeKube:
 
     def __init__(self):
         self.workflows, self.decided, self.stopped = {}, [], []
+        self.commit = "c0ffee"
+
+    def pipeline_commit(self):
+        return self.commit
 
     def submit(self, body):
         self.workflows.setdefault(body["metadata"]["name"], {**body, **wf()})
@@ -126,6 +168,13 @@ def test_a_request_runs_the_pipeline_and_its_gates_are_decided_in_the_registry(w
     assert list(kube.workflows) == [name]
     assert onboarding.step(db, kube) == 0                            # submitted once
     assert reg.run_of("qwen-small")["requester"] == "dev"
+    # the run records the pipeline commit it ran with; the template's current one is shown too
+    assert reg.run_of("qwen-small")["pipeline_commit"] == "c0ffee"
+    assert kube.workflows[name]["metadata"]["annotations"] == {onboarding.COMMIT_ANNOTATION: "c0ffee"}
+    kube.commit = "beef"
+    onboarding.step(db, kube)
+    assert reg.pipeline()["commit"] == "beef" and reg.pipeline()["template"] == "model-onboarding"
+    assert reg.run_of("qwen-small")["pipeline_commit"] == "c0ffee"   # a run keeps its own
 
     # an update is refused: a request is fixed once filed
     with pytest.raises(HTTPException) as e:

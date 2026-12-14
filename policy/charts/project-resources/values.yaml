@@ -1,6 +1,6 @@
 # From the registry (resources.py), at each publication:
 # projects: what each project has.
-#   - {id, langfuse: true|false, bucket: {name, quota_gb} | null}
+#   - {id, langfuse: true|false, bucket: {name, quota_gb, grants: {<bucket>: read|write|readwrite}} | null}
 projects: []
 # removed: projects whose resources' grace period is over. Their accounts and API keys
 # are taken away; the bucket and the Langfuse project's data stay for a person.

@@ -111,6 +111,17 @@ floor contains "platform" if {
 
 quota(p) := object.get(p, ["resources", "bucket", "quota_gb"], 10)
 
+# A grant on another bucket, or a wider one: the platform team (the buckets are the
+# platform's, and other projects' data may be in them).
+floor contains "platform" if {
+	change.kind == "project"
+	change.op != "delete"
+	some name, access in object.get(after, ["resources", "bucket", "grants"], {})
+	grant_rank[access] > grant_rank[object.get(before, ["resources", "bucket", "grants", name], "none")]
+}
+
+grant_rank := {"none": 0, "read": 1, "write": 2, "readwrite": 3}
+
 # --- the triggers: what a change does ---
 triggers contains "project.create" if {
 	change.kind == "project"

@@ -109,9 +109,17 @@ def test_chart_values_list_live_projects_and_removed_ones():
     assert v["removed"] == [{"id": "old", "langfuse": True, "bucket": {"name": "project-old"}}]
 
 
+def test_a_buckets_grants_go_to_the_chart():
+    rows = [row("pipe", "bucket", spec={"grants": {"models": "write", "argo-artifacts": "readwrite"}})]
+    v = resources.chart_values(rows, {"project": {}})
+    assert v["projects"] == [{"id": "pipe", "langfuse": False, "bucket": {
+        "name": "project-pipe", "quota_gb": 10, "grants": {"argo-artifacts": "readwrite", "models": "write"}}}]
+
+
 @pytest.mark.skipif(not shutil.which("helm"), reason="helm not installed")
 def test_the_chart_renders_the_secrets_and_jobs():
-    rows = [row("demo", "langfuse"), row("demo", "bucket"), row("old", "bucket", T0, T0)]
+    rows = [row("demo", "langfuse"), row("demo", "bucket", spec={"grants": {"models": "write", "shared": "read"}}),
+            row("old", "bucket", T0, T0)]
     values = resources.chart_values(rows, records(demo={"langfuse": {}, "bucket": {}}))
     values.update(vault={"vaultAuthRef": "a", "mount": "m"},
                   langfuse={"organizationId": "o", "database": {"host": "h", "name": "n", "username": "u",
@@ -127,6 +135,11 @@ def test_the_chart_renders_the_secrets_and_jobs():
     script = script["data"]["provision.sh"]
     assert "mc mb --ignore-existing root/project-demo" in script and "--size 10GiB" in script
     assert "mc admin user remove root project-old-rw" in script and "rb " not in script    # never a bucket
+    # the read-write account's policy: its bucket, then each grant (write: never delete)
+    assert ('policy project-demo-rw "$(statements project-demo "$ALL")" \\\n'
+            '  "$(statements models "$PUT")" \\\n  "$(statements shared "$GET")"') in script
+    assert 'policy project-demo-ro "$(statements project-demo "$GET")"' in script
+    assert "DeleteObject" not in script.split("PUT=")[1].split("\n")[0]
 
 
 class FakeKeycloak:
