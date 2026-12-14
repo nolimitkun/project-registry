@@ -562,7 +562,11 @@ mends a hand edit), a row in the publisher's health, and a portal tab.
   is that of what it serves (its `servedModel`, `<repo>@<commit>`), so models onboarded
   with `submit.sh` before the registry ran onboardings have theirs too
   (`MODEL_PAGES_BUCKET`), read only (`GET /onboarding/{id}/page`, or by catalog model,
-  `GET /models/{id}/page`). A restore from a snapshot brings
+  `GET /models/{id}/page`). Each run records the pipeline commit it ran with: the
+  publisher reads the template's `onboarding.mini-platform/pipeline-commit`
+  annotation, which the platform's pin script sets, and puts it on the Workflow and the
+  run; `GET /onboarding/pipeline` and the Onboarding tab show the commit the template
+  runs now. A restore from a snapshot brings
   the requests back but no runs: nothing is submitted again.
 
 ### Project resources
@@ -572,7 +576,12 @@ project (`langfuse: {}`), a MinIO bucket `project-<id>` with a read-write and a
 read-only account (`bucket: {quota_gb}`), and Keycloak groups `project-<id>-owners`
 and `project-<id>-members` with exactly the users it names (`groups`). Adding one, or
 a bigger quota, needs the platform team (a floor in `portal.rego`); dropping one, or
-changing who is in the groups, is the project owner's.
+changing who is in the groups, is the project owner's. A bucket's `grants` let its
+read-write account into the platform's other buckets: `read`, `write` (get and put,
+never delete, so what it writes stays, as the onboarding pipeline's published weights
+in `models`) or `readwrite`. Adding or widening a grant needs the platform team too;
+narrowing or dropping one is the owner's. The onboarding pipeline's own MinIO account
+is such a bucket's account (project `model-onboarding`).
 
 The publisher keeps them current (`registry/resources.py`, outputs `resources` and
 `groups`), after every data bundle and every five minutes:

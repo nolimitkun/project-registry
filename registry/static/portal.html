@@ -107,6 +107,8 @@ function el(tag, attrs, ...children) {
 }
 const json = (v) => JSON.stringify(v, null, 2);
 const when = (t) => t ? new Date(t).toLocaleString() : "";
+// where a pipeline commit (an onboarding run's, the template's) links to
+const PIPELINE_REPO = "https://github.com/nolimitkun/model-onboarding-pipeline";
 
 // --- login: authorization code with PKCE against the realm, tokens in sessionStorage ---
 let config = null;
@@ -896,7 +898,8 @@ async function viewCatalog() {
 // Model onboarding: a request is a record (approved like any change); once approved the
 // registry runs the pipeline, and its gates are decided here, never by the requester.
 async function viewOnboarding() {
-  const reqs = await api("GET", "/onboarding");
+  const [reqs, pipeline] = await Promise.all([api("GET", "/onboarding"), api("GET", "/onboarding/pipeline").catch(() => ({}))]);
+  const commitLink = (sha) => sha ? el("a", { href: `${PIPELINE_REPO}/commit/${sha}`, target: "_blank", rel: "noopener", title: sha }, el("code", {}, sha.slice(0, 10))) : muted("unknown");
   const runs = Object.fromEntries(await Promise.all(Object.keys(reqs).map(async (id) =>
     [id, await api("GET", `/onboarding/${encodeURIComponent(id)}/run`).catch(() => null)])));
   const gateRow = (id, gate, state) => {
@@ -932,7 +935,8 @@ async function viewOnboarding() {
       el("td", {}, el("strong", {}, id)), el("td", {}, el("code", {}, p["hf-repo"] || ""), " ", el("code", { title: p["hf-revision"] }, (p["hf-revision"] || "").slice(0, 10))),
       el("td", {}, run ? [el("code", {}, run.workflow), " ", el("span", { class: "chip" }, run.phase),
         run.has_page ? [" ", el("a", { href: `#/onboarding/${encodeURIComponent(id)}` }, "model page")] : "",
-        run.message ? el("div", { class: "muted" }, run.message) : "", releaseRow(id, run)] : muted("waiting for approval")),
+        run.message ? el("div", { class: "muted" }, run.message) : "",
+        el("div", { class: "muted" }, "pipeline ", commitLink(run.pipeline_commit)), releaseRow(id, run)] : muted("waiting for approval")),
       el("td", {}, run ? Object.entries(run.gates || {}).map(([g, s]) => gateRow(id, g, s)) : ""),
       el("td", {}, proposal("onboarding", id, "delete", () => ({}), "Withdraw")));
   });
@@ -955,6 +959,7 @@ async function viewOnboarding() {
   show(
     el("section", { class: "panel" }, el("h2", {}, "Model onboarding"),
       el("p", { class: "muted" }, "Each request runs the onboarding pipeline once the platform team and security approve it. Its gates are decided here: security by security, prod by the platform team, never by whoever asked."),
+      el("p", {}, "Pipeline: ", commitLink(pipeline.commit), pipeline.template ? [" (template ", el("code", {}, pipeline.template), ")"] : ""),
       rows.length ? table(["Request", "Model", "Run", "Gates", ""], rows) : el("p", { class: "muted" }, "No requests.")),
     el("section", { class: "panel" }, el("h2", {}, "Ask for a model"), form, file));
 }

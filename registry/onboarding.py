@@ -38,6 +38,9 @@ log = logging.getLogger("onboarding")
 
 SA = Path("/var/run/secrets/kubernetes.io/serviceaccount")
 TEMPLATE = "model-onboarding"
+# Set on the WorkflowTemplate by the platform's pin script (mini-platform-deployment
+# scripts/pin-onboarding-pipeline.sh): the pipeline commit it was rendered from.
+COMMIT_ANNOTATION = "onboarding.mini-platform/pipeline-commit"
 APPROVER = "onboarding-approver"
 GATES = ("security", "prod")
 FINAL = {"Succeeded", "Failed", "Error", "Withdrawn"}
@@ -82,7 +85,8 @@ def label(value: str) -> str:
     return re.sub(r"[^A-Za-z0-9_.-]", ".", value)[:63].strip("._-") or "unknown"
 
 
-def manifest(oid: str, change_id: int, spec: dict, namespace: str, requester: str) -> dict:
+def manifest(oid: str, change_id: int, spec: dict, namespace: str, requester: str,
+             commit: str | None = None) -> dict:
     return {
         "apiVersion": "argoproj.io/v1alpha1",
         "kind": "Workflow",
@@ -91,6 +95,7 @@ def manifest(oid: str, change_id: int, spec: dict, namespace: str, requester: st
             "namespace": namespace,
             "labels": {"registry.mini-platform/onboarding": oid,
                        "registry.mini-platform/requester": label(requester)},
+            **({"annotations": {COMMIT_ANNOTATION: commit}} if commit else {}),
         },
         "spec": {
             "workflowTemplateRef": {"name": TEMPLATE},
@@ -214,6 +219,16 @@ class Kube:
         if r.status_code != 409:                      # submitted before (a retry): the same run
             r.raise_for_status()
 
+    def pipeline_commit(self) -> str | None:
+        """The pipeline commit the template was rendered from; None if it doesn't say, or
+        isn't there (or can't be read: a run is still submitted, without one)."""
+        r = self._call("GET", f"/apis/argoproj.io/v1alpha1/namespaces/{self.ns}/workflowtemplates/{TEMPLATE}")
+        if r.status_code in (403, 404):
+            log.warning("template %s: HTTP %s, no pipeline commit", TEMPLATE, r.status_code)
+            return None
+        r.raise_for_status()
+        return ((r.json().get("metadata") or {}).get("annotations") or {}).get(COMMIT_ANNOTATION)
+
     def get(self, name: str) -> dict | None:
         r = self._call("GET", self._wf(name))
         if r.status_code == 404:
@@ -260,7 +275,11 @@ def step(db, kube: Kube, file_catalog=None) -> int:
     the runs of deleted requests, and file a successful run's catalog change
     (file_catalog(run, op, name, spec) -> change id). Returns how many things it did."""
     done = 0
+    commit = kube.pipeline_commit()
     with db.tx() as c:
+        c.execute("""insert into onboarding_pipeline (template, commit) values (%s, %s)
+                     on conflict (template) do update set commit = excluded.commit, checked_at = now()""",
+                  (TEMPLATE, commit))
         requests_ = {r["id"]: r["spec"] for r in c.execute("select id, spec from resource where kind = 'onboarding'")}
         runs = {r["id"]: r for r in c.execute("select * from onboarding_run")}
         created = {r["object_id"]: r for r in c.execute(
@@ -270,11 +289,11 @@ def step(db, kube: Kube, file_catalog=None) -> int:
         if oid in runs or oid not in created:
             continue
         ch = created[oid]
-        kube.submit(manifest(oid, ch["id"], spec, kube.ns, ch["created_by"]))
+        kube.submit(manifest(oid, ch["id"], spec, kube.ns, ch["created_by"], commit))
         with db.tx() as c:
-            c.execute("""insert into onboarding_run (id, change_id, workflow, requester, phase)
-                         values (%s, %s, %s, %s, 'Submitted') on conflict (id) do nothing""",
-                      (oid, ch["id"], workflow_name(oid, ch["id"]), ch["created_by"]))
+            c.execute("""insert into onboarding_run (id, change_id, workflow, requester, phase, pipeline_commit)
+                         values (%s, %s, %s, %s, 'Submitted', %s) on conflict (id) do nothing""",
+                      (oid, ch["id"], workflow_name(oid, ch["id"]), ch["created_by"], commit))
         log.info("onboarding %s: submitted %s", oid, workflow_name(oid, ch["id"]))
         done += 1
     with db.tx() as c:
