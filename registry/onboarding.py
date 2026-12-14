@@ -133,7 +133,18 @@ def page_slug(spec: dict) -> str | None:
     p = (spec or {}).get("parameters") or {}
     if not p.get("hf-repo") or not p.get("hf-revision"):
         return None
-    return re.sub(r"[^a-zA-Z0-9._-]+", "--", f"{p['hf-repo']}-{p['hf-revision'][:12]}").strip("-").lower()
+    return _slug(p["hf-repo"], p["hf-revision"])
+
+
+def served_page_slug(served_model: str | None) -> str | None:
+    """The model page of what a catalog model serves: its servedModel is the pipeline's
+    model id, <hf-repo>@<hf-revision>, onboarded through the registry or before it."""
+    repo, at, rev = (served_model or "").partition("@")
+    return _slug(repo, rev) if repo and at and rev else None
+
+
+def _slug(repo: str, revision: str) -> str:
+    return re.sub(r"[^a-zA-Z0-9._-]+", "--", f"{repo}-{revision[:12]}").strip("-").lower()
 
 
 def output(wf: dict, name: str) -> str | None:

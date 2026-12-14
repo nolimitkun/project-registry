@@ -156,7 +156,8 @@ def test_a_request_runs_the_pipeline_and_its_gates_are_decided_in_the_registry(w
 
     # the run succeeds with a release: its catalog change is filed once, in the requester's name
     filed = []
-    release = {"catalog": "qwen-small", "deployment": "model-prod/q-1", "servedModel": "Qwen/Q@abc", "transaction": name}
+    release = {"catalog": "qwen-small", "deployment": "model-prod/q-1", "servedModel": f"Qwen/Qwen2.5-0.5B-Instruct@{REV}",
+               "transaction": name}
     kube.workflows[name]["status"].update(phase="Succeeded", outputs={"parameters": [
         {"name": "catalog-change", "value": __import__("json").dumps(release)},
         {"name": "model-slug", "value": "qwen-qwen2-5-0-5b-instruct-7ae55760-8039b7"}]})   # a k8s name, not the page's
@@ -202,6 +203,9 @@ def test_a_request_runs_the_pipeline_and_its_gates_are_decided_in_the_registry(w
     with pytest.raises(HTTPException) as e:
         reg.page_of_run("qwen-small")
     assert e.value.status_code == 404                                  # no page store configured
+    with db.tx() as c:                                                 # the release, in the catalog (its change was withdrawn above)
+        c.execute("insert into resource (kind, id, spec) values ('model', 'qwen-small', %s) on conflict do nothing",
+                  (__import__("json").dumps(onboarding.catalog_spec(release, None)[1]),))
     s3 = FakeS3({"model-onboarding/model-pages/qwen--qwen2.5-0.5b-instruct-7ae557604adf/index.json":
                  b'{"model_id": "Qwen/Qwen2.5-0.5B-Instruct@7ae5576", "runs": [{"workflow": "w"}]}'})
     reg.model_pages = modelpages.ModelPages(s3, "model-onboarding")
@@ -214,6 +218,12 @@ def test_a_request_runs_the_pipeline_and_its_gates_are_decided_in_the_registry(w
     page = reg.page_of_run("qwen-small")
     assert page["runs"] == [{"workflow": "w"}] and page["model_slug"] == run["model_slug"]
     assert reg.page_of_model("qwen-small")["onboarding"] == "qwen-small"
+    with db.tx() as c:                                                 # onboarded before the registry: no run
+        c.execute("update onboarding_run set release = null where id = 'qwen-small'")
+    page = reg.page_of_model("qwen-small")
+    assert page["onboarding"] is None and page["model_slug"] == "qwen--qwen2.5-0.5b-instruct-7ae557604adf"
+    with db.tx() as c:
+        c.execute("update onboarding_run set release = %s where id = 'qwen-small'", (__import__("json").dumps(release),))
     for missing in (lambda: reg.page_of_model("deepseek-v4-pro"), lambda: reg.page_of_run("nope")):
         with pytest.raises(HTTPException) as e:
             missing()
@@ -304,6 +314,8 @@ def test_a_gate_is_recorded_and_resumed_as_the_approval_sensor(tmp_path, monkeyp
 
 def test_a_model_page_is_where_the_pipeline_puts_it():
     assert onboarding.page_slug(SPEC) == "qwen--qwen2.5-0.5b-instruct-7ae557604adf"
+    assert onboarding.served_page_slug(f"Qwen/Qwen2.5-0.5B-Instruct@{REV}") == onboarding.page_slug(SPEC)
+    assert onboarding.served_page_slug("deepseek-v4-pro") is None and onboarding.served_page_slug(None) is None
     assert onboarding.page_slug({"parameters": {"hf-repo": "Org/M_x"}}) is None
 
 
