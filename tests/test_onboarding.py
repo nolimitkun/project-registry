@@ -159,7 +159,7 @@ def test_a_request_runs_the_pipeline_and_its_gates_are_decided_in_the_registry(w
     release = {"catalog": "qwen-small", "deployment": "model-prod/q-1", "servedModel": "Qwen/Q@abc", "transaction": name}
     kube.workflows[name]["status"].update(phase="Succeeded", outputs={"parameters": [
         {"name": "catalog-change", "value": __import__("json").dumps(release)},
-        {"name": "model-slug", "value": "qwen--qwen2.5-0.5b-instruct-7ae557604adf"}]})
+        {"name": "model-slug", "value": "qwen-qwen2-5-0-5b-instruct-7ae55760-8039b7"}]})   # a k8s name, not the page's
 
     def file_catalog(run, op, model, spec):
         filed.append((run["requester"], op, model, spec["auto"]))
@@ -207,20 +207,10 @@ def test_a_request_runs_the_pipeline_and_its_gates_are_decided_in_the_registry(w
     reg.model_pages = modelpages.ModelPages(s3, "model-onboarding")
     run = reg.run_of("qwen-small")
     assert run["model_slug"] == "qwen--qwen2.5-0.5b-instruct-7ae557604adf" and run["has_page"] is True
-    with db.tx() as c:                                                 # a run that finished before slugs were kept
-        c.execute("update onboarding_run set model_slug = null where id = 'qwen-small'")
+    with db.tx() as c:                                                 # a run from before slugs were kept, or a wrong one
+        c.execute("update onboarding_run set model_slug = 'qwen-qwen2-5-0-5b-instruct-7ae55760-8039b7' where id = 'qwen-small'")
     onboarding.step(db, kube)
     assert reg.run_of("qwen-small")["model_slug"] == "qwen--qwen2.5-0.5b-instruct-7ae557604adf"
-    gone = kube.workflows.pop(name)                                    # its workflow cleaned up: no slug, read once
-    with db.tx() as c:
-        c.execute("update onboarding_run set model_slug = null where id = 'qwen-small'")
-    onboarding.step(db, kube)
-    assert reg.run_of("qwen-small")["model_slug"] == "" and reg.run_of("qwen-small")["has_page"] is False
-    kube.workflows[name] = gone
-    onboarding.step(db, kube)
-    assert reg.run_of("qwen-small")["model_slug"] == ""                # not read again
-    with db.tx() as c:
-        c.execute("update onboarding_run set model_slug = %s where id = 'qwen-small'", (run["model_slug"],))
     page = reg.page_of_run("qwen-small")
     assert page["runs"] == [{"workflow": "w"}] and page["model_slug"] == run["model_slug"]
     assert reg.page_of_model("qwen-small")["onboarding"] == "qwen-small"
@@ -310,6 +300,11 @@ def test_a_gate_is_recorded_and_resumed_as_the_approval_sensor(tmp_path, monkeyp
     waiting = wf(security=("Succeeded", "Succeeded"))
     assert kube.decide("onboard-q-7", "security", "approve", "sec", "") is False
     assert [c[0] for c in calls] == ["GET"]
+
+
+def test_a_model_page_is_where_the_pipeline_puts_it():
+    assert onboarding.page_slug(SPEC) == "qwen--qwen2.5-0.5b-instruct-7ae557604adf"
+    assert onboarding.page_slug({"parameters": {"hf-repo": "Org/M_x"}}) is None
 
 
 def test_a_release_becomes_a_catalog_change():

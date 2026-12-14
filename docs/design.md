@@ -555,8 +555,10 @@ mends a hand edit), a row in the publisher's health, and a portal tab.
   policy asks for then. The run keeps its release, so this works after Argo has
   cleaned up the workflow. A run's model page, the pipeline's own record of every run
   of the model (each step's verdict, metrics, findings and evidence, the tuned config,
-  lifecycle events), shows in the portal: the registry keeps the run's `model-slug`
-  output and reads `model-pages/<slug>/index.json` from the pipeline's bucket
+  lifecycle events), shows in the portal: the registry works out where the pipeline
+  puts it from the request's repository and commit, as `publish_model_page.py` does
+  (not the run's `model-slug` output, a Kubernetes name), and reads
+  `model-pages/<slug>/index.json` from the pipeline's bucket
   (`MODEL_PAGES_BUCKET`), read only (`GET /onboarding/{id}/page`, or by catalog model,
   `GET /models/{id}/page`). A restore from a snapshot brings
   the requests back but no runs: nothing is submitted again.
