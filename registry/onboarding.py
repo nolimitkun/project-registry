@@ -287,6 +287,14 @@ def step(db, kube: Kube, file_catalog=None) -> int:
         if cc:                                          # kept: the workflow may be gone by a refiling
             with db.tx() as c:
                 c.execute("update onboarding_run set release = %s where id = %s", (Jsonb(cc), oid))
+    with db.tx() as c:                                  # a finished run never read for its slug (one
+        old = list(c.execute("select id, workflow from onboarding_run "   # from before it was kept): once;
+                             "where model_slug is null and phase = any(%s)", (sorted(FINAL),)))  # '' = none
+    for run in old:
+        wf = kube.get(run["workflow"])
+        with db.tx() as c:
+            c.execute("update onboarding_run set model_slug = %s where id = %s",
+                      ((output(wf, "model-slug") if wf else None) or "", run["id"]))
     if file_catalog:
         with db.tx() as c:                              # a release to file: a run's first, or one asked for again
             todo = list(c.execute("select * from onboarding_run where phase = 'Succeeded' and catalog_change_id is null"))

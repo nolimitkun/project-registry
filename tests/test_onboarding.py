@@ -207,6 +207,20 @@ def test_a_request_runs_the_pipeline_and_its_gates_are_decided_in_the_registry(w
     reg.model_pages = modelpages.ModelPages(s3, "model-onboarding")
     run = reg.run_of("qwen-small")
     assert run["model_slug"] == "qwen--qwen2.5-0.5b-instruct-7ae557604adf" and run["has_page"] is True
+    with db.tx() as c:                                                 # a run that finished before slugs were kept
+        c.execute("update onboarding_run set model_slug = null where id = 'qwen-small'")
+    onboarding.step(db, kube)
+    assert reg.run_of("qwen-small")["model_slug"] == "qwen--qwen2.5-0.5b-instruct-7ae557604adf"
+    gone = kube.workflows.pop(name)                                    # its workflow cleaned up: no slug, read once
+    with db.tx() as c:
+        c.execute("update onboarding_run set model_slug = null where id = 'qwen-small'")
+    onboarding.step(db, kube)
+    assert reg.run_of("qwen-small")["model_slug"] == "" and reg.run_of("qwen-small")["has_page"] is False
+    kube.workflows[name] = gone
+    onboarding.step(db, kube)
+    assert reg.run_of("qwen-small")["model_slug"] == ""                # not read again
+    with db.tx() as c:
+        c.execute("update onboarding_run set model_slug = %s where id = 'qwen-small'", (run["model_slug"],))
     page = reg.page_of_run("qwen-small")
     assert page["runs"] == [{"workflow": "w"}] and page["model_slug"] == run["model_slug"]
     assert reg.page_of_model("qwen-small")["onboarding"] == "qwen-small"
