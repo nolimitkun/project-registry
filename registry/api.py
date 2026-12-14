@@ -26,7 +26,7 @@ from pydantic import BaseModel
 
 import datetime as dt
 
-from . import activation, approvals, health, onboarding, picks, usage, wakeup
+from . import activation, approvals, health, modelpages, onboarding, picks, usage, wakeup
 from . import db as dbm
 from .auth import ROLE_GROUPS, User, current_user
 from . import bundles, insight
@@ -123,8 +123,9 @@ def drop_gone_keys(before: dict, after: dict) -> dict:
 class Registry:
     def __init__(self, db: dbm.DB, renderer: Renderer, store: Store, opa_url: str,
                  policy_bundle="gateway-policy", data_bundle="gateway-projects", signing_keyid: str | None = None,
-                 kagent_wiring=None, usage_reader: usage.Reader | None = None):
+                 kagent_wiring=None, usage_reader: usage.Reader | None = None, model_pages=None):
         self.db, self.renderer, self.store, self.opa_url = db, renderer, store, opa_url.rstrip("/")
+        self.model_pages = model_pages       # the onboarding pipeline's model pages (modelpages.py)
         self.usage = usage_reader            # the gateway's spend and usage (usage.py), if configured
         self.kagent_wiring = kagent_wiring    # checks a proposed agent's kagent wiring (render.py)
         self.policy_bundle, self.data_bundle = policy_bundle, data_bundle
@@ -190,7 +191,34 @@ class Registry:
             ch = c.execute("select state from change_request where id = %s",
                            (run["catalog_change_id"],)).fetchone() if (run.get("catalog_change_id") or 0) > 0 else None
             run["catalog_change_state"] = ch["state"] if ch else None
+        run["has_page"] = bool(run.get("model_slug") and self.model_pages)
         return run
+
+    def _page(self, slug: str | None, what: str) -> dict:
+        if not slug or not self.model_pages:
+            raise HTTPException(404, f"{what} has no model page")
+        try:
+            page = self.model_pages.index(slug)
+        except Exception as e:                               # the page store, unreachable or refusing
+            log.warning("model page %s: %s", slug, e)
+            raise HTTPException(503, "the model pages can't be read now")
+        if page is None:
+            raise HTTPException(404, f"{what} has no model page yet")
+        return {"model_slug": slug, **page}
+
+    def page_of_run(self, oid: str) -> dict:
+        """The model page of an onboarding run (the pipeline's index.json for its model)."""
+        return self._page(self.run_of(oid).get("model_slug"), f"onboarding {oid}")
+
+    def page_of_model(self, model: str) -> dict:
+        """The model page of a catalog model: the latest successful run released as it."""
+        with self.db.tx() as c:
+            row = c.execute("""select id, model_slug from onboarding_run
+                               where phase = 'Succeeded' and release->>'catalog' = %s
+                               order by updated_at desc limit 1""", (model,)).fetchone()
+        if not row:
+            raise HTTPException(404, f"model {model} wasn't released by an onboarding run")
+        return {"onboarding": row["id"], **self._page(row["model_slug"], f"model {model}")}
 
     def refile_release(self, user: User, oid: str, comment: str | None) -> dict:
         """Asks for a run's release to be filed again, once the catalog change it filed was
@@ -893,6 +921,14 @@ def create_app(reg: Registry) -> FastAPI:
     def onboarding_run(oid: str, user: User = Depends(current_user)):
         return reg.run_of(oid)
 
+    @app.get("/onboarding/{oid}/page")
+    def onboarding_page(oid: str, user: User = Depends(current_user)):
+        return reg.page_of_run(oid)
+
+    @app.get("/models/{oid}/page")
+    def model_page(oid: str, user: User = Depends(current_user)):
+        return reg.page_of_model(oid)
+
     @app.post("/onboarding/{oid}/release")
     def onboarding_release(oid: str, body: ReleaseIn | None = None, user: User = Depends(current_user)):
         return reg.refile_release(user, oid, body.comment if body else None)
@@ -939,9 +975,11 @@ def _from_env() -> FastAPI:
     db.migrate()
     s3 = boto3.client("s3", endpoint_url=env["S3_ENDPOINT"], region_name=env.get("AWS_REGION", "us-east-1"))
     reader = usage.Reader(usage.Bucket(s3, env["USAGE_BUCKET"])) if env.get("USAGE_BUCKET") else None
+    pages = modelpages.ModelPages(s3, env["MODEL_PAGES_BUCKET"]) if env.get("MODEL_PAGES_BUCKET") else None
     return create_app(Registry(db, renderer_from_env(env),
                                Store(s3, env["S3_BUCKET"], env.get("BUNDLE_PREFIX", "")), env["OPA_URL"],
-                               kagent_wiring=kagent_wiring_from_env(env), usage_reader=reader))
+                               kagent_wiring=kagent_wiring_from_env(env), usage_reader=reader,
+                               model_pages=pages))
 
 
 app = _from_env() if os.environ.get("DATABASE_URL") else None

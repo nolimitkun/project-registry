@@ -228,7 +228,9 @@ function route() {
   show_nav(name);
   show(el("p", { class: "muted" }, "Loading…"));
   const params = Object.fromEntries(new URLSearchParams(query || ""));
-  const page = name === "projects" && id ? viewProject(id) : name === "changes" && id ? viewChange(Number(id)) : views[name](params || {});
+  const page = name === "projects" && id ? viewProject(id) : name === "changes" && id ? viewChange(Number(id))
+    : name === "onboarding" && id ? viewModelPage(`/onboarding/${encodeURIComponent(id)}/page`, `onboarding ${id}`)
+    : name === "catalog" && id ? viewModelPage(`/models/${encodeURIComponent(id)}/page`, `model ${id}`) : views[name](params || {});
   page.catch((e) => show(el("p", { class: "error" }, e.message)));
   refreshBadge();
 }
@@ -873,7 +875,8 @@ async function viewCatalog() {
   const tasks = settings.tasks || {};
   const price = (p, k) => p && p[k] != null ? `$${p[k]}` : "";
   const modelRows = Object.entries(models).map(([id, m]) => el("tr", {},
-    el("td", {}, el("strong", {}, id)), el("td", {}, el("span", { class: "chip" }, m.placement || "")), el("td", {}, m.provider || ""),
+    el("td", {}, el("strong", {}, id), m.provider === "KServe" ? [" ", el("a", { href: `#/catalog/${encodeURIComponent(id)}` }, "model page")] : ""),
+    el("td", {}, el("span", { class: "chip" }, m.placement || "")), el("td", {}, m.provider || ""),
     numTd(price(m.price, "input")), numTd(price(m.price, "output")), el("td", {}, m.servedModel ? el("code", {}, m.servedModel) : ""),
     el("td", {}, m.auto === false ? el("span", { class: "chip" }, "not in auto") : chips(Object.entries(tasks).filter(([, ms]) => ms.includes(id)).map(([t]) => t)))));
   const byRisk = {};
@@ -927,7 +930,9 @@ async function viewOnboarding() {
     const run = runs[id], p = spec.parameters || {};
     return el("tr", {},
       el("td", {}, el("strong", {}, id)), el("td", {}, el("code", {}, p["hf-repo"] || ""), " ", el("code", { title: p["hf-revision"] }, (p["hf-revision"] || "").slice(0, 10))),
-      el("td", {}, run ? [el("code", {}, run.workflow), " ", el("span", { class: "chip" }, run.phase), run.message ? el("div", { class: "muted" }, run.message) : "", releaseRow(id, run)] : muted("waiting for approval")),
+      el("td", {}, run ? [el("code", {}, run.workflow), " ", el("span", { class: "chip" }, run.phase),
+        run.has_page ? [" ", el("a", { href: `#/onboarding/${encodeURIComponent(id)}` }, "model page")] : "",
+        run.message ? el("div", { class: "muted" }, run.message) : "", releaseRow(id, run)] : muted("waiting for approval")),
       el("td", {}, run ? Object.entries(run.gates || {}).map(([g, s]) => gateRow(id, g, s)) : ""),
       el("td", {}, proposal("onboarding", id, "delete", () => ({}), "Withdraw")));
   });
@@ -952,6 +957,36 @@ async function viewOnboarding() {
       el("p", { class: "muted" }, "Each request runs the onboarding pipeline once the platform team and security approve it. Its gates are decided here: security by security, prod by the platform team, never by whoever asked."),
       rows.length ? table(["Request", "Model", "Run", "Gates", ""], rows) : el("p", { class: "muted" }, "No requests.")),
     el("section", { class: "panel" }, el("h2", {}, "Ask for a model"), form, file));
+}
+
+// The onboarding pipeline's model page (its publish-model-page step's index.json, every
+// run of the model), laid out as the pipeline renders it (publish_model_page.py render_page).
+async function viewModelPage(path, what) {
+  const page = await api("GET", path);
+  const runs = page.runs || [], last = runs[runs.length - 1];
+  const back = page.onboarding ? el("a", { href: `#/onboarding/${encodeURIComponent(page.onboarding)}` }, `onboarding ${page.onboarding}`) : el("a", { href: "#/onboarding" }, "Model onboarding");
+  if (!last) return show(el("section", { class: "panel" }, el("h2", {}, page.model_id || what), back, el("p", { class: "muted" }, "No runs on this page yet.")));
+  const val = (v) => typeof v === "number" ? (Number.isInteger(v) ? String(v) : v.toFixed(4).replace(/0+$/, "")) : typeof v === "object" ? JSON.stringify(v) : String(v);
+  const size = (b) => b == null ? "" : b < 1024 ? `${b} B` : b < 1 << 20 ? `${(b / 1024).toFixed(1)} KiB` : b < 1 << 30 ? `${(b / (1 << 20)).toFixed(1)} MiB` : `${(b / (1 << 30)).toFixed(1)} GiB`;
+  const steps = Object.entries(last.steps || {});
+  const verdict = (v) => el("span", { class: "chip" + (/fail|block|reject/i.test(v) ? " error" : "") }, v);
+  const stepPanel = ([s, d]) => el("section", { class: "panel" }, el("h3", {}, s, " ", verdict(d.verdict)),
+    Object.keys(d.metrics || {}).length ? table(["Metric", numTh("Value")], Object.entries(d.metrics).map(([k, v]) => el("tr", {}, el("td", {}, k), numTd(val(v))))) : "",
+    (d.findings || []).length ? [el("h4", {}, "Findings"), el("ul", {}, d.findings.map((f) => el("li", {}, typeof f === "string" ? f : JSON.stringify(f))))] : "",
+    (d.artifacts || []).length ? [el("h4", {}, "Evidence"), el("p", { class: "muted" }, "In MinIO; the portal shows where, not the files."),
+      table(["Name", numTh("Size"), "Where", "sha256"], d.artifacts.map((a) => el("tr", {}, el("td", {}, a.name), numTd(size(a.bytes)), el("td", {}, el("code", {}, a.uri || "")), el("td", {}, el("code", { title: a.sha256 }, (a.sha256 || "").slice(0, 12))))))] : "");
+  show(
+    el("section", { class: "panel" }, el("h2", {}, page.model_id || what), el("p", { class: "muted" }, "Generated by ", el("code", {}, last.workflow), ` on ${last.published}. `, back),
+      table(["Field", "Value"], [["Variant", last.variant_id], ["Runtime digest", last.runtime_digest], ["GPU profile", last.gpu_profile], ["Lifecycle status", last.status], ["Page", `model-pages/${page.model_slug}`]]
+        .map(([k, v]) => el("tr", {}, el("td", {}, k), el("td", {}, el("code", {}, v || "")))))),
+    el("section", { class: "panel" }, el("h2", {}, "Verdicts"),
+      table(["Step", "Verdict", numTh("Findings")], steps.map(([s, d]) => el("tr", {}, el("td", {}, s), el("td", {}, verdict(d.verdict)), numTd(String((d.findings || []).length)))))),
+    last.config ? el("section", { class: "panel" }, el("h2", {}, "Serving config (tuned)"), el("pre", {}, JSON.stringify(last.config, null, 2))) : "",
+    steps.map(stepPanel),
+    (page.events || []).length ? el("section", { class: "panel" }, el("h2", {}, "Lifecycle events"),
+      table(["When", "Run", "Status", "Note"], [...page.events].reverse().map((e) => el("tr", {}, el("td", {}, e.at), el("td", {}, el("code", {}, e.workflow)), el("td", {}, el("strong", {}, e.status)), el("td", {}, e.note || ""))))) : "",
+    el("section", { class: "panel" }, el("h2", {}, "History"),
+      table(["Run", "Variant", "Status", "Published"], [...runs].reverse().map((r) => el("tr", {}, el("td", {}, el("code", {}, r.workflow)), el("td", {}, el("code", {}, r.variant_id)), el("td", {}, r.status), el("td", {}, r.published))))));
 }
 
 async function viewStatus() {
