@@ -11,8 +11,7 @@ data:
   provision.js: |
     // Each project's Langfuse project (its id is the project's) and one API key, the
     // pair in its Secret; for a removed project, the registry's API keys are deleted
-    // and its data stays. Langfuse's own Prisma client, as the deployment repo's
-    // langfuse-project chart does.
+    // and its data stays. Through Langfuse's own Prisma client.
     const crypto = require("crypto");
     const fs = require("fs");
     process.env.DATABASE_URL =

@@ -42,7 +42,6 @@ TEMPLATE = "model-onboarding"
 # scripts/pin-onboarding-pipeline.sh): the pipeline commit it was rendered from.
 COMMIT_ANNOTATION = "onboarding.mini-platform/pipeline-commit"
 APPROVER = "onboarding-approver"
-GATES = ("security", "prod")
 FINAL = {"Succeeded", "Failed", "Error", "Withdrawn"}
 
 ID_RE = re.compile(r"^[a-z0-9]([a-z0-9-]{0,38}[a-z0-9])?$")        # leaves room in a workflow name
