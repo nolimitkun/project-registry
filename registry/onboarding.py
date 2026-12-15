@@ -70,6 +70,19 @@ def validate(oid: str, spec: dict | None) -> list[str]:
         errors.append("parameters.hf-repo: the Hugging Face repository, org/name")
     if not SHA_RE.match(str(params.get("hf-revision", ""))):
         errors.append("parameters.hf-revision: the repository's commit, 40 hex digits")
+    if "serving-config" in params:
+        try:
+            fixed = json.loads(params["serving-config"])
+        except (TypeError, ValueError):
+            fixed = None
+        if not isinstance(fixed, dict):
+            errors.append("parameters.serving-config: a JSON object of vLLM flag -> value")
+        elif (fixed.get("trust-remote-code") not in (None, False, "false")
+              and params.get("allow-remote-code") != "true"):
+            # the model's own code would run in every vLLM start: that is the audited
+            # exception allow-remote-code, which the security approver sees on the request
+            errors.append("parameters.serving-config: trust-remote-code needs "
+                          "allow-remote-code=true (an audited exception)")
     if "note" in spec and not isinstance(spec["note"], str):
         errors.append("note: a string")
     return errors
