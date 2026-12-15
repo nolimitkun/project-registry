@@ -24,6 +24,19 @@ def test_a_request_is_a_repo_a_commit_and_workflow_parameters():
     assert onboarding.validate("q", {**SPEC, "extra": 1}) == ["the spec has parameters and an optional note, nothing else"]
 
 
+def test_remote_code_in_serving_config_needs_the_audited_exception():
+    """Refused at filing, before an approver is asked (the pipeline's prepare refuses it too)."""
+    def check(**params):
+        return onboarding.validate("q", {"parameters": {**SPEC["parameters"], **params}})
+    rc = "parameters.serving-config: trust-remote-code needs allow-remote-code=true (an audited exception)"
+    assert check(**{"serving-config": '{"trust-remote-code": true}'}) == [rc]
+    assert check(**{"serving-config": '{"trust-remote-code": "true"}', "allow-remote-code": "false"}) == [rc]
+    assert check(**{"serving-config": '{"trust-remote-code": true}', "allow-remote-code": "true"}) == []
+    assert check(**{"serving-config": '{"trust-remote-code": false, "enforce-eager": true}'}) == []
+    assert check(**{"serving-config": "[1]"}) == ["parameters.serving-config: a JSON object of vLLM flag -> value"]
+    assert check(**{"serving-config": "{nope"}) == ["parameters.serving-config: a JSON object of vLLM flag -> value"]
+
+
 def test_the_workflow_comes_from_the_template_with_the_requests_parameters():
     m = onboarding.manifest("qwen-small", 7, SPEC, "model-onboarding", "dev@example.com")
     assert m["metadata"]["name"] == "onboard-qwen-small-7"

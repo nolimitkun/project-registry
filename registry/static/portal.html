@@ -471,6 +471,14 @@ function projectForm(id, p, classes, modelNames, allKeys) {
       proposal("projects", id, "update", () => ({ spec: JSON.parse(advanced.value) }), null, [advanced])));
 }
 
+// The scan's audited exceptions a request asks for: the security approver must see them.
+function auditedExceptions(p) {
+  const asked = [["allow-remote-code", "runs the model's own code"], ["allow-pickle", "loads pickle weights"]]
+    .filter(([k]) => (p || {})[k] === "true");
+  return asked.length ? el("p", { class: "error" }, "Audited exception: ",
+    asked.map(([k, what]) => el("span", { class: "chip", title: what }, `${k}=true`))) : null;
+}
+
 // The policy's parameters reviewers decide (the gateway policy's settings/schema.json).
 const SETTINGS = {
   data_classes: "The placements each data class allows. A project's placements are capped by its class.",
@@ -561,6 +569,7 @@ async function viewChange(cid) {
   };
   const done = new Set(c.approvals.filter((a) => a.decision === "approve").map((a) => a.role));
   const open = c.required_approvals.filter((r) => !done.has(r));
+  const exceptions = c.kind === "onboarding" ? auditedExceptions((c.after || {}).parameters) : null;
   const diff = changedPaths(c.before, c.after).filter(() => c.before && c.after).map(([k, a, z]) => el("tr", {}, el("td", {}, el("code", {}, k)), el("td", { class: "muted" }, a), el("td", {}, z)));
   const pending = ["pending_approval", "approved"].includes(c.state);
   const yours = c.yours || [];
@@ -570,6 +579,7 @@ async function viewChange(cid) {
       el("p", {}, "State: ", el("strong", { class: `state-${c.state}` }, c.state), c.bundle_revision ? ` · bundle ${c.bundle_revision}` : "",
         ` · by ${c.created_by} · ${when(c.created_at)}`),
       c.error ? el("p", { class: "error" }, c.error) : null,
+      exceptions,
       el("p", {}, "Needs: ", c.required_approvals.map((r) => el("span", { class: "chip" }, r + (done.has(r) ? " ✓" : "")))),
       c.approvals.length ? el("ul", {}, c.approvals.map((a) => el("li", {}, `${a.decision} as ${a.role} by ${a.approver}, ${when(a.at)}${a.comment ? ": " + a.comment : ""}`))) : null,
       pending && (yours.length || mayWithdraw) ? el("div", { class: "row" }, comment,
@@ -932,7 +942,7 @@ async function viewOnboarding() {
   const rows = Object.entries(reqs).map(([id, spec]) => {
     const run = runs[id], p = spec.parameters || {};
     return el("tr", {},
-      el("td", {}, el("strong", {}, id)), el("td", {}, el("code", {}, p["hf-repo"] || ""), " ", el("code", { title: p["hf-revision"] }, (p["hf-revision"] || "").slice(0, 10))),
+      el("td", {}, el("strong", {}, id)), el("td", {}, el("code", {}, p["hf-repo"] || ""), " ", el("code", { title: p["hf-revision"] }, (p["hf-revision"] || "").slice(0, 10)), auditedExceptions(p)),
       el("td", {}, run ? [el("code", {}, run.workflow), " ", el("span", { class: "chip" }, run.phase),
         run.has_page ? [" ", el("a", { href: `#/onboarding/${encodeURIComponent(id)}` }, "model page")] : "",
         run.message ? el("div", { class: "muted" }, run.message) : "",
@@ -942,7 +952,7 @@ async function viewOnboarding() {
   });
   const id = el("input", { placeholder: "qwen-small" }), repo = el("input", { placeholder: "Qwen/Qwen2.5-0.5B-Instruct" });
   const rev = el("input", { placeholder: "the repository's 40-character commit" }), note = el("input", { placeholder: "why" });
-  const extra = el("textarea", { rows: 5, placeholder: "other workflow parameters, one name=value per line\nbaseline-class=xs\ngpu-profile=rtx5090x1" });
+  const extra = el("textarea", { rows: 5, placeholder: "other workflow parameters, one name=value per line\nvllm-version=v0.32.0\nbaseline-class=xs" });
   const body = () => {
     const parameters = { "hf-repo": repo.value.trim(), "hf-revision": rev.value.trim() };
     for (const line of extra.value.split("\n").map((l) => l.trim()).filter(Boolean)) {

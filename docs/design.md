@@ -530,7 +530,12 @@ mends a hand edit), a row in the publisher's health, and a portal tab.
   (`sync_agentregistry`). A `catalog` change: the platform team and security.
 - **Model onboarding** (`registry/onboarding.py`). An `onboarding` record is one run of
   the onboarding pipeline: its spec is the workflow's parameters (`hf-repo`,
-  `hf-revision` required; the pipeline's prepare step checks every parameter). Anyone
+  `hf-revision` required; the pipeline's prepare step checks every parameter). A
+  `serving-config` that sets `trust-remote-code` is refused at filing unless the request
+  also sets `allow-remote-code: "true"`, the audited exception, which the portal shows
+  the approvers (as `allow-pickle`). This is the only way to start a run: the pipeline
+  has no other entry, and the platform's bundle carries the local run profile, so a
+  request names the model, its commit, `vllm-version` and `baseline-class`. Anyone
   signed in may ask; the platform team and security approve; it can't be edited,
   only withdrawn (deleted, which stops the run). Once its create change is active,
   the publisher submits a Workflow from the `model-onboarding` WorkflowTemplate in

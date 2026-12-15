@@ -986,7 +986,7 @@ def test_a_change_shows_and_guards_what_auto_picks(world):
     assert report["auto"]["moves"] == []
 
     # a release promoted onto the catalog name: no pick moves, but the deployment its calls
-    # now go to must serve (the onboarding pipeline's promote-catalog files exactly this)
+    # now go to must serve (the registry files exactly this for a successful onboarding run)
     reg.serving = lambda deployment: "no replicas" if deployment == "model-prod/zero" else None
     with pytest.raises(HTTPException) as e:
         reg.submit(ALICE, "model", "qwen3.6-27b", "update", api.ChangeIn(spec={"deployment": "model-prod/zero"}))
