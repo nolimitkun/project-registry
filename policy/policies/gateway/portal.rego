@@ -3,7 +3,7 @@
 # data.portal.required_approvals with the change as input:
 #
 #   input.change   {kind: project | agent | exception | policy | model | google_api |
-#                   tool | catalog | setting | onboarding, object_id,
+#                   tool | catalog | setting | onboarding | serving, object_id,
 #                   op: create | update | delete, before, after}
 #                   before / after: the record (projects/schema.json, agents/schema.json,
 #                   or an exception entry); for a policy change (a commit
@@ -70,6 +70,10 @@ floor contains "security" if {
 	change.kind == "onboarding"
 	change.op == "create"
 }
+
+# Which model releases a serving namespace runs (the registry scales them): the platform
+# team. The registry checks the GPU budget and that auto keeps picking served models.
+floor contains "platform" if change.kind == "serving"
 
 # Direct calls to every on-prem model deployment, past the catalog (deployments: true,
 # for the onboarding pipeline): the platform team and security, whatever the setting.
@@ -269,7 +273,7 @@ may_submit if {
 # Otherwise the project's owners, for the project and its agents and exceptions
 # (not the catalog or the settings: they have no owner group),
 may_submit if {
-	not change.kind in (catalog_kinds | {"setting"})
+	not change.kind in (catalog_kinds | {"setting", "serving"})
 	input.owner_group
 	input.owner_group in input.groups
 }

@@ -85,6 +85,20 @@ def test_the_pipeline_commit_is_the_templates_annotation(tmp_path, monkeypatch):
         kube.pipeline_commit()
 
 
+def test_the_form_gets_the_templates_parameters_and_unknown_names_are_refused():
+    tpl = {"spec": {"arguments": {"parameters": [
+        {"name": "hf-repo", "description": "The repository."},
+        {"name": "gpu-profile", "value": "h100x1", "description": "GPU pool key."},
+        {"name": "free-gpu", "value": "false"}]}}}
+    known = onboarding.parameters(tpl)
+    assert known == [{"name": "hf-repo", "default": None, "required": True, "description": "The repository."},
+                     {"name": "gpu-profile", "default": "h100x1", "required": False, "description": "GPU pool key."},
+                     {"name": "free-gpu", "default": "false", "required": False, "description": ""}]
+    assert onboarding.unknown({"parameters": {"hf-repo": "a/b", "gpu-profle": "x"}}, known) == [
+        "parameters.gpu-profle: the pipeline has no such parameter"]
+    assert onboarding.unknown({"parameters": {"anything": "x"}}, None) == []      # not known yet: prepare checks
+
+
 def wf(security=None, prod=None, phase="Running"):
     """A workflow as Argo reports it: a human-gate node per gate reached, with its wait
     and check nodes (phases: None = not reached)."""
@@ -116,10 +130,13 @@ class FakeKube:
 
     def __init__(self):
         self.workflows, self.decided, self.stopped = {}, [], []
-        self.commit = "c0ffee"
+        self.commit, self.params = "c0ffee", None
 
     def pipeline_commit(self):
         return self.commit
+
+    def pipeline_parameters(self):
+        return self.params
 
     def submit(self, body):
         self.workflows.setdefault(body["metadata"]["name"], {**body, **wf()})
@@ -165,6 +182,16 @@ def test_a_request_runs_the_pipeline_and_its_gates_are_decided_in_the_registry(w
     with pytest.raises(HTTPException) as e:
         reg.submit(DEV, "onboarding", "qwen-small", "create", api.ChangeIn(spec={"parameters": {"hf-repo": "x"}}))
     assert e.value.status_code == 422
+    # once the publisher has read the template, a parameter it doesn't have is refused at filing
+    kube = FakeKube()
+    kube.params = onboarding.parameters({"spec": {"arguments": {"parameters": [
+        {"name": n} for n in ("hf-repo", "hf-revision", "baseline-class")]}}})
+    onboarding.step(db, kube)
+    assert [p["name"] for p in reg.pipeline()["parameters"]] == ["hf-repo", "hf-revision", "baseline-class"]
+    with pytest.raises(HTTPException) as e:
+        reg.submit(DEV, "onboarding", "qwen-small", "create",
+                   api.ChangeIn(spec={"parameters": {**SPEC["parameters"], "gpu-profle": "x"}}))
+    assert e.value.detail == {"errors": ["parameters.gpu-profle: the pipeline has no such parameter"]}
     ch = reg.submit(DEV, "onboarding", "qwen-small", "create", api.ChangeIn(spec=SPEC))
     assert ch["required_approvals"] == ["platform", "security"]
     reg.decide(ALICE, ch["id"], "approve", None)
@@ -172,7 +199,6 @@ def test_a_request_runs_the_pipeline_and_its_gates_are_decided_in_the_registry(w
     rev = pub.publish_once()
     reg.status({"labels": {"id": "opa-1"}, "bundles": {"gateway-projects": {"active_revision": rev}}})
 
-    kube = FakeKube()
     with pytest.raises(HTTPException) as e:                          # no run before the publisher submits it
         reg.run_of("qwen-small")
     assert e.value.status_code == 404
@@ -395,3 +421,93 @@ def test_a_release_becomes_a_catalog_change():
     old = {"placement": "onprem", "provider": "KServe", "deployment": "model-prod/q-0", "servedModel": "Qwen/Q@old"}
     assert onboarding.catalog_spec(cc, old) == ("update", {"deployment": "model-prod/q-1", "servedModel": "Qwen/Q@abc"})
     assert onboarding.catalog_spec(cc, {**old, "deployment": "model-prod/q-1", "servedModel": "Qwen/Q@abc"}) is None
+
+
+WF = "onboard-q-7"
+RUN_WF = {"metadata": {"name": WF}, "status": {"nodes": {
+    WF: {"id": WF, "name": WF, "type": "DAG", "phase": "Running"},
+    f"{WF}-111": {"id": f"{WF}-111", "name": f"{WF}.prepare", "displayName": "prepare", "templateName": "prepare",
+                  "type": "Pod", "phase": "Succeeded", "startedAt": "2026-12-20T10:00:00Z",
+                  "finishedAt": "2026-12-20T10:01:00Z",
+                  "outputs": {"artifacts": [{"name": "main-logs", "s3": {"key": "k"}}]}},
+    f"{WF}-222": {"id": f"{WF}-222", "name": f"{WF}.scan-model", "displayName": "scan-model",
+                  "templateName": "scan-model", "type": "Pod", "phase": "Running",
+                  "startedAt": "2026-12-20T10:02:00Z"},
+    f"{WF}-333": {"id": f"{WF}-333", "name": f"{WF}.gate.wait", "displayName": "wait", "templateName": "wait",
+                  "type": "Suspend", "phase": "Pending"}}}}
+
+
+def test_a_runs_steps_are_its_pods_and_gate_waits_in_order():
+    s = onboarding.steps(RUN_WF)
+    assert [(x["name"], x["type"], x["has_log"]) for x in s] == [
+        ("prepare", "Pod", True), ("scan-model", "Pod", True), ("wait", "Suspend", False)]   # not started: last
+    assert s[0]["finished_at"] == "2026-12-20T10:01:00Z" and s[1]["phase"] == "Running"
+    assert onboarding.pod_name(WF, RUN_WF["status"]["nodes"][f"{WF}-111"]) == f"{WF}-prepare-111"
+    assert onboarding.pod_name(WF, RUN_WF["status"]["nodes"][WF]) == WF
+
+
+def test_a_steps_log_comes_from_the_archive_once_its_pod_is_done(monkeypatch):
+    asked = []
+
+    class R:
+        def __init__(self, code, text):
+            self.status_code, self.text, self.ok = code, text, code == 200
+
+        def raise_for_status(self):
+            if not self.ok:
+                raise onboarding.requests.HTTPError(str(self.status_code))
+
+    answers = {}
+
+    def get(url, timeout, params=None):
+        asked.append((url.removeprefix("http://argo:2746"), params))
+        return answers[url.removeprefix("http://argo:2746").split("?")[0]]
+    monkeypatch.setattr(onboarding.requests, "get", get)
+    logs = onboarding.ArgoLogs("http://argo:2746/")
+    answers[f"/artifact-files/model-onboarding/workflows/{WF}/{WF}-111/outputs/main-logs"] = R(200, "a\nb\n")
+    assert logs.log("model-onboarding", RUN_WF, f"{WF}-111") == "a\nb\n"
+    # a running step: the pod's log, one JSON object per line
+    answers[f"/api/v1/workflows/model-onboarding/{WF}/log"] = R(
+        200, '{"result":{"content":"scanning","podName":"p"}}\n{"result":{"content":"done"}}\nnot json\n')
+    assert logs.log("model-onboarding", RUN_WF, f"{WF}-222") == "scanning\ndone\n"
+    assert asked[-1][1] == {"podName": f"{WF}-scan-model-222", "logOptions.container": "main",
+                            "logOptions.tailLines": onboarding.LOG_LINES}
+    # the archive refusing (the Argo Server can't read its bucket): the pod, if it's still there
+    answers[f"/artifact-files/model-onboarding/workflows/{WF}/{WF}-111/outputs/main-logs"] = R(500, "x")
+    assert logs.log("model-onboarding", RUN_WF, f"{WF}-111") == "scanning\ndone\n"
+    assert logs.log("model-onboarding", RUN_WF, f"{WF}-333") is None            # a gate wait has no log
+    assert logs.log("model-onboarding", RUN_WF, "nope") is None
+    assert onboarding.tail("\n".join(str(i) for i in range(3000))).splitlines()[0] == "1000"
+
+
+@pytest.mark.skipif(not DSN, reason="TEST_DATABASE_URL not set")
+def test_a_runs_logs_are_its_requesters_and_the_reviewers(world):  # noqa: F811
+    db, reg = world["db"], world["reg"]
+    with db.tx() as c:
+        c.execute("insert into onboarding_run (id, change_id, workflow, requester, phase) "
+                  "values ('q', 1, %s, 'dev', 'Running')", (WF,))
+
+    class Kube:
+        ns = "model-onboarding"
+
+        def get(self, name):
+            return RUN_WF if name == WF else None
+
+    class Logs:
+        def log(self, ns, wf, node):
+            return "the log\n" if node == f"{WF}-111" else None
+
+    with pytest.raises(HTTPException) as e:                           # not configured
+        reg.run_steps("q")
+    assert e.value.status_code == 503
+    reg.onboarding_kube, reg.argo_logs = Kube(), Logs()
+    assert [s["name"] for s in reg.run_steps("q")] == ["prepare", "scan-model", "wait"]
+    assert reg.run_log(DEV, "q", f"{WF}-111") == "the log\n"           # the requester
+    assert reg.run_log(SEC, "q", f"{WF}-111") == "the log\n"           # security
+    assert reg.run_log(ALICE, "q", f"{WF}-111") == "the log\n"         # the platform team
+    with pytest.raises(HTTPException) as e:
+        reg.run_log(User("eve", {"team-a"}), "q", f"{WF}-111")
+    assert e.value.status_code == 403
+    with pytest.raises(HTTPException) as e:
+        reg.run_log(DEV, "q", f"{WF}-333")
+    assert e.value.status_code == 404

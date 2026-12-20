@@ -74,18 +74,20 @@ def serving(deployment: str) -> str | None:
 
 
 def impact(before: list[Path], after: list[Path], models: dict, opa: str = "opa", serving=serving,
-           models_before: dict | None = None) -> dict:
+           models_before: dict | None = None, deployments: set[str] | None = None) -> dict:
     """The evidence: the moves, and the models auto picks after the change that nobody serves
     (`unserved`: model -> why). Checked: every model a pick moves onto, and every model
     picked whose deployment the change repoints (models_before: the model records before;
     a release promoted onto the same name moves no pick, but its calls go to the new
-    deployment). `stranded`: the picks on an unserved model. `unknown` names the models the
+    deployment). `deployments`: also every model picked that one of these deployments
+    serves (a serving change scales them). `stranded`: the picks on an unserved model. `unknown` names the models the
     cluster couldn't be asked about."""
     now = picks(after, opa)
     moved = moves(picks(before, opa), now)
     picked = {m for tasks in now.values() for m in tasks.values() if m}
     repointed = {m for m in picked if models_before is not None
                  and (models_before.get(m) or {}).get("deployment") != (models.get(m) or {}).get("deployment")}
+    repointed |= {m for m in picked if (models.get(m) or {}).get("deployment") in (deployments or set())}
     unserved, unknown = {}, []
     for m in sorted({x["after"] for x in moved if x["after"]} | repointed):
         deployment = (models.get(m) or {}).get("deployment")

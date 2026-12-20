@@ -68,7 +68,8 @@ create table if not exists gateway_key (
 -- approvals), as a named constraint so a new kind is one migration
 alter table resource drop constraint if exists resource_kind_check;
 alter table resource add constraint resource_kind_check check (kind in (
-  'project', 'agent', 'exception', 'model', 'google_api', 'tool', 'catalog', 'setting', 'onboarding'));
+  'project', 'agent', 'exception', 'model', 'google_api', 'tool', 'catalog', 'setting', 'onboarding',
+  'serving'));
 -- a model onboarding request's run (onboarding.py): its workflow, where it is, its gates
 create table if not exists onboarding_run (
   id text primary key, change_id bigint not null, workflow text not null, requester text not null,
@@ -102,6 +103,15 @@ create table if not exists onboarding_gate (
   decision text not null check (decision in ('approve', 'reject')), approver text not null, comment text,
   decided_at timestamptz not null default now(), applied_at timestamptz, applied boolean,
   unique (workflow, gate));
+-- a serving change carried out (serving.py): the replicas set, and why it stopped (error)
+create table if not exists serving_apply (
+  change_id bigint primary key references change_request(id), applied jsonb not null default '{}',
+  error text, at timestamptz not null default now());
+-- notifications sent to the webhook (notify.py): one row per event, so none is sent twice
+create table if not exists notification_sent (
+  key text primary key, sent_at timestamptz not null default now());
+-- the template's parameters as the publisher last read them (the request form, unknown names)
+alter table onboarding_pipeline add column if not exists parameters jsonb;
 -- the states, as a named constraint so a new state is one migration
 alter table change_request drop constraint if exists change_request_state_check;
 alter table change_request add constraint change_request_state_check check (state in (
@@ -138,9 +148,10 @@ CATALOG_KINDS = ("model", "google_api", "tool", "catalog")
 # The policy's parameters reviewers decide (data_classes, autonomy, approvals): like the
 # catalog, a change to one may change any project's decisions.
 SETTING_KINDS = ("setting",)
-# Requests the registry carries out rather than publishes (onboarding.py): a model
-# onboarding run. Records like the rest (approval, audit), not part of any bundle.
-REQUEST_KINDS = ("onboarding",)
+# Requests the registry carries out rather than publishes: a model onboarding run
+# (onboarding.py), the replicas of a serving namespace's releases (serving.py). Records
+# like the rest (approval, audit), not part of any bundle.
+REQUEST_KINDS = ("onboarding", "serving")
 KINDS = PROJECT_KINDS + CATALOG_KINDS + SETTING_KINDS + REQUEST_KINDS
 
 

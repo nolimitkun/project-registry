@@ -216,3 +216,13 @@ test_project_resources_need_the_platform_team_to_add if {
 	g := object.union(project, {"resources": {"groups": {"owners": ["a"]}}})
 	roles("project", "update", g, object.union(g, {"resources": {"groups": {"owners": ["a", "b"]}}})) == {"project_owner"}
 }
+
+test_a_serving_change_is_the_platform_teams if {
+	swap := {"replicas": {"qwen4": 0, "qwen-small": 1}}
+	roles("serving", "create", null, swap) == {"platform"}
+	roles("serving", "update", {"replicas": {"qwen4": 1}}, swap) == {"platform"}
+	c := {"kind": "serving", "object_id": "model-prod", "op": "create", "before": null, "after": swap}
+	portal.may_submit with input as {"change": c, "requester": "pat", "groups": ["platform-admins"]}
+	not portal.may_submit with input as {"change": c, "requester": "dev", "groups": []}
+	not portal.may_submit with input as {"change": c, "requester": "dev", "groups": ["team-a"], "owner_group": "team-a"}
+}

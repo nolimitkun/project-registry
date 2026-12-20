@@ -75,6 +75,7 @@
     <button data-view="exceptions">Exceptions</button>
     <button data-view="catalog">Catalog</button>
     <button data-view="onboarding">Onboarding</button>
+    <button data-view="serving">Serving</button>
     <button data-view="settings">Settings</button>
     <button data-view="changes">Changes</button>
     <button data-view="publications">Publications</button>
@@ -219,7 +220,7 @@ let me = null;
 // Every view has an address (#/changes/82, #/projects/admin, #/usage?project=admin&days=7),
 // so a change can be sent to its approvers, and Back and reload work.
 const views = { inbox: viewInbox, projects: viewProjects, agents: viewAgents, exceptions: viewExceptions, catalog: viewCatalog,
-  onboarding: viewOnboarding,
+  onboarding: viewOnboarding, serving: viewServing,
   settings: viewSettings, changes: viewChanges, publications: viewPublications, usage: viewUsage, status: viewStatus,
   explain: viewExplain, audit: viewAudit };
 function go(path) { const h = "#/" + path; if (location.hash === h) route(); else location.hash = h; }
@@ -232,22 +233,32 @@ function route() {
   const params = Object.fromEntries(new URLSearchParams(query || ""));
   const page = name === "projects" && id ? viewProject(id) : name === "changes" && id ? viewChange(Number(id))
     : name === "onboarding" && id ? viewModelPage(`/onboarding/${encodeURIComponent(id)}/page`, `onboarding ${id}`)
-    : name === "catalog" && id ? viewModelPage(`/models/${encodeURIComponent(id)}/page`, `model ${id}`) : views[name](params || {});
+    : name === "catalog" && id ? viewModelPage(`/models/${encodeURIComponent(id)}/page`, `model ${id}`)
+    : name === "serving" && id ? viewServingNs(id, params || {}) : views[name](params || {});
   page.catch((e) => show(el("p", { class: "error" }, e.message)));
   refreshBadge();
 }
 async function refreshBadge() {
   try {
-    const n = (await api("GET", "/changes?awaiting=me")).length;
+    const n = (await api("GET", "/inbox")).count;
     const b = document.getElementById("badge"); b.textContent = n; b.hidden = !n;
   } catch { /* the badge is a hint; the inbox itself says what failed */ }
 }
 
 async function viewInbox() {
-  const changes = await api("GET", "/changes?awaiting=me");
+  const [changes, inbox] = await Promise.all([api("GET", "/changes?awaiting=me"), api("GET", "/inbox")]);
+  const onb = (id) => el("a", { href: "#/onboarding" }, id);
   show(el("section", { class: "panel" }, el("h2", {}, "Waiting for me"),
     el("p", { class: "muted" }, "Changes with an open approval you may give: not your own, not yet decided by you."),
-    changes.length ? changesTable(changes, true) : el("p", {}, "Nothing waits for you.")));
+    changes.length ? changesTable(changes, true) : el("p", {}, "No change waits for you.")),
+    inbox.gates.length ? el("section", { class: "panel" }, el("h2", {}, "Onboarding gates"),
+      el("p", { class: "muted" }, "Gates of onboarding runs you may decide (not your own requests). Decide them on the Onboarding page, after checking the run's evidence."),
+      table(["Request", "Workflow", "Gate", "Asked by", "As"], inbox.gates.map((g) => el("tr", {}, el("td", {}, onb(g.onboarding)),
+        el("td", {}, el("code", {}, g.workflow)), el("td", {}, el("strong", {}, g.gate)), el("td", {}, g.requester), el("td", {}, g.as))))) : "",
+    inbox.runs_ended.length ? el("section", { class: "panel" }, el("h2", {}, "Your runs that ended"),
+      el("p", { class: "muted" }, "Your onboarding requests whose run ended in the last week."),
+      table(["Request", "Workflow", "Result", "At"], inbox.runs_ended.map((r) => el("tr", {}, el("td", {}, onb(r.onboarding)),
+        el("td", {}, el("code", {}, r.workflow)), el("td", {}, el("span", { class: "chip" }, r.phase)), el("td", {}, new Date(r.at).toLocaleString()))))) : "");
 }
 
 // Propose a change in two steps: Review asks the registry what submitting would file (validated
@@ -939,6 +950,35 @@ async function viewOnboarding() {
       : el("span", { class: "error" }, `refused: ${run.catalog_error || ""}`),
       again ? [" ", el("button", { class: "action", onclick: refile }, "File it again"), out] : "");
   };
+  // The run's steps (its pods and gate waits) and, for its requester and the reviewers, their logs.
+  const stepsBox = (id) => {
+    const box = el("div");
+    const load = async () => {
+      box.replaceChildren(muted("Loading steps…"));
+      try {
+        const steps = await api("GET", `/onboarding/${encodeURIComponent(id)}/run/steps`);
+        const logBox = el("div");
+        const showLog = (s) => async () => {
+          logBox.replaceChildren(muted(`Loading the log of ${s.name}…`));
+          try { const r = await api("GET", `/onboarding/${encodeURIComponent(id)}/run/steps/${encodeURIComponent(s.id)}/log`);
+            logBox.replaceChildren(el("div", { class: "row" }, el("strong", {}, s.name), " ", muted("last 2,000 lines"), " ", el("button", { class: "action", onclick: () => logBox.replaceChildren() }, "Close")), el("pre", {}, r.log || "(empty)")); }
+          catch (e) { logBox.replaceChildren(el("p", { class: "error" }, e.message)); }
+        };
+        const took = (s) => s.started_at && s.finished_at ? `${Math.round((new Date(s.finished_at) - new Date(s.started_at)) / 1000)} s` : "";
+        box.replaceChildren(table(["Step", "Phase", "Started", "Took", ""], steps.map((s) => el("tr", {},
+          el("td", {}, s.name, s.message ? el("div", { class: "muted" }, s.message) : ""), el("td", {}, el("span", { class: "chip" }, s.phase || "")),
+          el("td", {}, s.started_at ? new Date(s.started_at).toLocaleTimeString() : muted("not yet")), el("td", {}, took(s)),
+          el("td", {}, s.has_log && s.started_at ? el("button", { class: "action", onclick: showLog(s) }, "Log") : "")))), logBox);
+      } catch (e) { box.replaceChildren(el("p", { class: "error" }, e.message)); }
+    };
+    return el("div", {}, el("button", { class: "action", onclick: load }, "Steps"), box);
+  };
+  // A succeeded run's release can be served from here: the Serving page, with it pre-filled.
+  const serveLink = (run) => {
+    const dep = (run.release || {}).deployment || "";
+    const [ns, name] = dep.split("/");
+    return run.phase === "Succeeded" && ns && name ? el("a", { href: `#/serving/${encodeURIComponent(ns)}?serve=${encodeURIComponent(name)}` }, "Serve this release") : "";
+  };
   const rows = Object.entries(reqs).map(([id, spec]) => {
     const run = runs[id], p = spec.parameters || {};
     return el("tr", {},
@@ -946,15 +986,30 @@ async function viewOnboarding() {
       el("td", {}, run ? [el("code", {}, run.workflow), " ", el("span", { class: "chip" }, run.phase),
         run.has_page ? [" ", el("a", { href: `#/onboarding/${encodeURIComponent(id)}` }, "model page")] : "",
         run.message ? el("div", { class: "muted" }, run.message) : "",
-        el("div", { class: "muted" }, "pipeline ", commitLink(run.pipeline_commit)), releaseRow(id, run)] : muted("waiting for approval")),
+        el("div", { class: "muted" }, "pipeline ", commitLink(run.pipeline_commit)), releaseRow(id, run), serveLink(run), stepsBox(id)] : muted("waiting for approval")),
       el("td", {}, run ? Object.entries(run.gates || {}).map(([g, s]) => gateRow(id, g, s)) : ""),
       el("td", {}, proposal("onboarding", id, "delete", () => ({}), "Withdraw")));
   });
+  // The request form: the four fields every request states, then (from the pinned template's
+  // parameters, as the publisher last read them) every other parameter with its default and
+  // description; only the ones changed from their default are sent.
   const id = el("input", { placeholder: "qwen-small" }), repo = el("input", { placeholder: "Qwen/Qwen2.5-0.5B-Instruct" });
   const rev = el("input", { placeholder: "the repository's 40-character commit" }), note = el("input", { placeholder: "why" });
-  const extra = el("textarea", { rows: 5, placeholder: "other workflow parameters, one name=value per line\nvllm-version=v0.32.0\nbaseline-class=xs" });
+  const vllm = el("input", { placeholder: "v0.32.0, or nightly" });
+  const klass = el("select", {}, el("option", { value: "" }, "choose…"), ["xs", "s", "m", "l", "xl"].map((k) => el("option", { value: k }, k)));
+  const MAIN = { "hf-repo": repo, "hf-revision": rev, "vllm-version": vllm, "baseline-class": klass };
+  const known = (pipeline.parameters || []).filter((x) => !(x.name in MAIN));
+  const advanced = {};
+  const extra = el("textarea", { rows: 5, placeholder: "other workflow parameters, one name=value per line\ngpu-profile=h100x1" });
+  const advRows = known.map((x) => {
+    const input = el("input", { value: x.default ?? "", placeholder: x.required ? "required" : "" });
+    advanced[x.name] = [input, x.default ?? ""];
+    return el("tr", {}, el("td", {}, el("code", {}, x.name)), el("td", {}, input), el("td", { class: "muted" }, x.description || ""));
+  });
   const body = () => {
-    const parameters = { "hf-repo": repo.value.trim(), "hf-revision": rev.value.trim() };
+    const parameters = {};
+    for (const [k, input] of Object.entries(MAIN)) if (input.value.trim()) parameters[k] = input.value.trim();
+    for (const [k, [input, dflt]] of Object.entries(advanced)) if (input.value.trim() !== String(dflt)) parameters[k] = input.value.trim();
     for (const line of extra.value.split("\n").map((l) => l.trim()).filter(Boolean)) {
       const i = line.indexOf("="); if (i < 1) throw new Error(`not name=value: ${line}`);
       parameters[line.slice(0, i).trim()] = line.slice(i + 1).trim();
@@ -962,9 +1017,13 @@ async function viewOnboarding() {
     return { spec: { parameters, ...(note.value ? { note: note.value } : {}) } };
   };
   const form = el("div", {}, el("div", { class: "row" }, el("label", {}, "Id ", id), el("label", {}, "Repository ", repo), el("label", {}, "Commit ", rev)),
-    el("div", { class: "row" }, el("label", {}, "Note ", note)), extra);
+    el("div", { class: "row" }, el("label", {}, "vLLM ", vllm), el("label", { title: "Total parameters before quantization: xs < 4B, s 4-15B, m 15-70B, l 70-250B, xl > 250B" }, "Size class ", klass), el("label", {}, "Note ", note)),
+    known.length ? el("details", {}, el("summary", {}, `Advanced: the pipeline's other ${known.length} parameters (pipeline `, commitLink(pipeline.commit), ")"),
+      el("p", { class: "muted" }, "Defaults as the pinned template has them; only the values you change are sent."), table(["Parameter", "Value", "What it is"], advRows))
+      : el("div", {}, muted("The pipeline's parameters aren't known yet: give others as name=value."), extra));
   const file = el("div");
-  const refresh = () => file.replaceChildren(proposal("onboarding", id.value.trim(), "create", body, "Review request", [repo, rev, note, extra]));
+  const refresh = () => file.replaceChildren(proposal("onboarding", id.value.trim(), "create", body, "Review request",
+    [repo, rev, note, vllm, klass, extra, ...Object.values(advanced).map(([i]) => i)]));
   id.addEventListener("change", refresh); refresh();
   show(
     el("section", { class: "panel" }, el("h2", {}, "Model onboarding"),
@@ -972,6 +1031,53 @@ async function viewOnboarding() {
       el("p", {}, "Pipeline: ", commitLink(pipeline.commit), pipeline.template ? [" (template ", el("code", {}, pipeline.template), ")"] : ""),
       rows.length ? table(["Request", "Model", "Run", "Gates", ""], rows) : el("p", { class: "muted" }, "No requests.")),
     el("section", { class: "panel" }, el("h2", {}, "Ask for a model"), form, file));
+}
+
+// Serving: which model releases each serving namespace runs. A change (a `serving` record,
+// approved by the platform team) sets the replicas of the releases it lists; the registry
+// checks the namespace's GPUs and that auto keeps picking served models, then scales them.
+async function viewServing() {
+  const nss = await api("GET", "/serving");
+  const names = Object.keys(nss);
+  if (names.length === 1) return go(`serving/${encodeURIComponent(names[0])}`);
+  show(el("section", { class: "panel" }, el("h2", {}, "Serving"),
+    names.length ? table(["Namespace", "GPUs"], names.map((n) => el("tr", {}, el("td", {}, el("a", { href: `#/serving/${encodeURIComponent(n)}` }, n)), el("td", {}, String(nss[n])))))
+      : el("p", { class: "muted" }, "The registry scales no namespace here (SERVING_GPUS unset).")));
+}
+
+async function viewServingNs(ns, params) {
+  const s = await api("GET", `/serving/${encodeURIComponent(ns)}`);
+  const rels = Object.entries(s.releases);
+  const inputs = {};
+  for (const [name, r] of rels) inputs[name] = el("input", { type: "number", min: 0, value: r.record ?? r.replicas, style: "width: 5em" });
+  const serve = params.serve;
+  if (serve && inputs[serve]) {                   // "Serve this release": it at 1, and others off if the GPUs need it
+    inputs[serve].value = 1;
+    let used = rels.reduce((n, [name, r]) => n + Number(inputs[name].value) * r.gpus, 0);
+    for (const [name, r] of rels) if (used > s.budget && name !== serve && r.gpus && Number(inputs[name].value) > 0) { used -= Number(inputs[name].value) * r.gpus; inputs[name].value = 0; }
+  }
+  const usedEl = el("strong");
+  const recount = () => { const n = rels.reduce((t, [name, r]) => t + Number(inputs[name].value || 0) * r.gpus, 0);
+    usedEl.textContent = `${n} of ${s.budget} GPU${s.budget === 1 ? "" : "s"}`; usedEl.className = n > s.budget ? "error" : ""; };
+  Object.values(inputs).forEach((i) => i.addEventListener("input", recount)); recount();
+  // the change lists the releases the record manages already, and any whose count is changed
+  const body = () => {
+    const replicas = {};
+    for (const [name, r] of rels) { const v = Number(inputs[name].value); if (r.record !== null && r.record !== undefined || v !== r.replicas) replicas[name] = v; }
+    return { spec: { replicas } };
+  };
+  const last = s.last_change;
+  show(el("section", { class: "panel" }, el("h2", {}, `Serving: ${ns}`),
+    el("p", { class: "muted" }, "Live replicas as the cluster reports them. A release the record doesn't list is unmanaged: the registry leaves it alone. The onboarding pipeline scales releases too (deploy, and free-gpu / restore-gpu during a run)."),
+    el("p", {}, "GPUs in use now: ", `${s.gpus_used} of ${s.budget}`),
+    s.borrowed_by.length ? el("p", { class: "error" }, `Onboarding run ${s.borrowed_by.join(", ")} is borrowing this namespace's GPU; a change can be filed once it gives it back.`) : "",
+    last ? el("p", {}, "Last change: ", el("a", { href: `#/changes/${last.id}` }, `#${last.id}`), " ", el("span", { class: "chip" }, last.state),
+      last.error ? el("span", { class: "error" }, ` stopped: ${last.error}`) : last.at ? muted(` carried out ${new Date(last.at).toLocaleString()}`) : "") : "",
+    table(["Release", "Live", "GPUs each", "Record", "Wanted"], rels.map(([name, r]) => el("tr", {},
+      el("td", {}, el("code", {}, name), name === serve ? [" ", el("span", { class: "chip" }, "to serve")] : ""), el("td", {}, String(r.replicas)), el("td", {}, String(r.gpus)),
+      el("td", {}, r.record === null || r.record === undefined ? muted("unmanaged") : String(r.record)), el("td", {}, inputs[name])))),
+    el("p", {}, "After this change: ", usedEl),
+    proposal("servings", ns, s.record ? "update" : "create", body, "Review change", Object.values(inputs))));
 }
 
 // The onboarding pipeline's model page (its publish-model-page step's index.json, every
