@@ -26,7 +26,7 @@ from pydantic import BaseModel
 
 import datetime as dt
 
-from . import activation, approvals, health, modelpages, onboarding, picks, usage, wakeup
+from . import activation, approvals, health, modelpages, onboarding, picks, serving, usage, wakeup
 from . import db as dbm
 from .auth import ROLE_GROUPS, User, current_user
 from . import bundles, insight
@@ -42,8 +42,9 @@ KINDS = {"projects": "project", "agents": "agent", "exceptions": "exception",
          "models": "model", "google-apis": "google_api", "tools": "tool", "catalog": "catalog",
          # the policy's parameters (data_classes, autonomy, approvals): platform team only
          "settings": "setting",
-         # requests the registry carries out (onboarding.py): a model onboarding run
-         "onboarding": "onboarding"}
+         # requests the registry carries out: a model onboarding run (onboarding.py), the
+         # replicas of a serving namespace's model releases (serving.py)
+         "onboarding": "onboarding", "servings": "serving"}
 PORTAL = Path(__file__).resolve().parent / "static" / "portal.html"
 
 
@@ -123,8 +124,13 @@ def drop_gone_keys(before: dict, after: dict) -> dict:
 class Registry:
     def __init__(self, db: dbm.DB, renderer: Renderer, store: Store, opa_url: str,
                  policy_bundle="gateway-policy", data_bundle="gateway-projects", signing_keyid: str | None = None,
-                 kagent_wiring=None, usage_reader: usage.Reader | None = None, model_pages=None):
+                 kagent_wiring=None, usage_reader: usage.Reader | None = None, model_pages=None,
+                 serving_kube: serving.Kube | None = None, onboarding_kube: onboarding.Kube | None = None,
+                 argo_logs: onboarding.ArgoLogs | None = None):
         self.db, self.renderer, self.store, self.opa_url = db, renderer, store, opa_url.rstrip("/")
+        self.serving_kube = serving_kube     # the serving namespaces' releases (serving.py), if configured
+        self.onboarding_kube = onboarding_kube  # the runs' workflows, read for their steps (onboarding.py)
+        self.argo_logs = argo_logs           # their steps' logs, from the Argo Server
         self.model_pages = model_pages       # the onboarding pipeline's model pages (modelpages.py)
         self.usage = usage_reader            # the gateway's spend and usage (usage.py), if configured
         self.kagent_wiring = kagent_wiring    # checks a proposed agent's kagent wiring (render.py)
@@ -172,6 +178,63 @@ class Registry:
         mine = self.roles_of(c, user, change)
         return [r for r in change["required_approvals"] if r not in done and r in mine]
 
+    def inbox(self, user: User) -> dict:
+        """What waits for this user: the changes they may approve (yours), the onboarding gates
+        they may decide (decide_gate's rules), and their own runs that ended in the last week.
+        `count`: the first two, the portal's badge."""
+        with self.db.tx() as c:
+            pending = c.execute("""select id, kind, object_id, op, state, required_approvals, created_by,
+                                          created_at, before, after from change_request
+                                   where state = 'pending_approval' order by id desc limit 500""").fetchall()
+            approvals = {}
+            for a in c.execute("select change_id, approver, role, decision from approval where change_id = any(%s)",
+                               ([r["id"] for r in pending],)):
+                approvals.setdefault(a["change_id"], []).append(a)
+            changes = []
+            for r in pending:
+                if mine := self.yours(c, user, r, approvals.get(r["id"], [])):
+                    changes.append({k: r[k] for k in ("id", "kind", "object_id", "op", "created_by", "created_at")}
+                                   | {"yours": mine})
+            runs = c.execute("select id, workflow, requester, phase, gates, updated_at from onboarding_run "
+                             "where phase not in ('Succeeded', 'Failed', 'Error', 'Withdrawn') or "
+                             "(requester = %s and updated_at > now() - interval '7 days') order by updated_at desc",
+                             (user.name,)).fetchall()
+            decided = {(g["workflow"], g["gate"]) for g in c.execute(
+                "select workflow, gate from onboarding_gate where workflow = any(%s)", ([r["workflow"] for r in runs],))}
+        approvers, gates = {}, []
+        for r in runs:
+            for gate, st in (r["gates"] or {}).items():
+                if st != "waiting" or r["requester"] == user.name or (r["workflow"], gate) in decided:
+                    continue
+                if gate not in approvers:
+                    try:
+                        approvers[gate] = self.gate_approvers(gate) or []
+                    except (requests.RequestException, OSError) as e:
+                        log.warning("inbox: who decides gate %s: %s", gate, e)
+                        approvers[gate] = []
+                if mine := [x for x in approvers[gate] if ROLE_GROUPS.get(x) in user.groups]:
+                    gates.append({"onboarding": r["id"], "workflow": r["workflow"], "gate": gate,
+                                  "requester": r["requester"], "as": mine[0], "since": r["updated_at"]})
+        ended = [{"onboarding": r["id"], "workflow": r["workflow"], "phase": r["phase"], "at": r["updated_at"]}
+                 for r in runs if r["requester"] == user.name and r["phase"] in onboarding.FINAL]
+        return {"count": len(changes) + len(gates), "changes": changes, "gates": gates, "runs_ended": ended}
+
+    # --- serving: which releases a namespace runs (serving.py) ---
+    def serving_live(self, ns: str) -> dict:
+        if self.serving_kube is None or ns not in serving.budgets():
+            raise HTTPException(404, f"the registry scales no releases in {ns}")
+        with self.db.tx() as c:
+            row = c.execute("select spec from resource where kind = 'serving' and id = %s", (ns,)).fetchone()
+            last = c.execute("""select ch.id, ch.state, a.applied, a.error, a.at from change_request ch
+                                left join serving_apply a on a.change_id = ch.id
+                                where ch.kind = 'serving' and ch.object_id = %s order by ch.id desc limit 1""",
+                             (ns,)).fetchone()
+        try:
+            out = serving.live(self.serving_kube, ns, row["spec"] if row else None)
+        except (requests.RequestException, OSError) as e:
+            raise HTTPException(503, f"can't read the releases in {ns}: {e}") from e
+        return {**out, "record": row["spec"] if row else None, "last_change": last}
+
     # --- model onboarding: a request's run and its gates (onboarding.py) ---
     def gate_approvers(self, gate: str) -> list[str]:
         """data.portal.gate_approvers[gate]: the roles that may decide a gate. None: no one."""
@@ -183,8 +246,9 @@ class Registry:
     def pipeline(self) -> dict:
         """The onboarding template and the pipeline commit it runs, as the publisher last read it."""
         with self.db.tx() as c:
-            row = c.execute("select template, commit, checked_at from onboarding_pipeline order by template limit 1").fetchone()
-        return row or {"template": onboarding.TEMPLATE, "commit": None, "checked_at": None}
+            row = c.execute("select template, commit, checked_at, parameters from onboarding_pipeline "
+                            "order by template limit 1").fetchone()
+        return row or {"template": onboarding.TEMPLATE, "commit": None, "checked_at": None, "parameters": None}
 
     def run_of(self, oid: str) -> dict:
         with self.db.tx() as c:
@@ -199,6 +263,39 @@ class Registry:
             run["catalog_change_state"] = ch["state"] if ch else None
         run["has_page"] = bool(run.get("model_slug") and self.model_pages)
         return run
+
+    def _workflow(self, oid: str) -> tuple[dict, dict]:
+        run = self.run_of(oid)
+        if self.onboarding_kube is None:
+            raise HTTPException(503, "the registry reads no workflows here (ONBOARDING_NAMESPACE unset)")
+        try:
+            wf = self.onboarding_kube.get(run["workflow"])
+        except (requests.RequestException, OSError) as e:
+            raise HTTPException(503, f"can't read workflow {run['workflow']}: {e}") from e
+        if wf is None:
+            raise HTTPException(404, f"workflow {run['workflow']} is gone (its time to live is over)")
+        return run, wf
+
+    def run_steps(self, oid: str) -> list[dict]:
+        """The run's steps (onboarding.steps): anyone signed in, like the run."""
+        return onboarding.steps(self._workflow(oid)[1])
+
+    def run_log(self, user: User, oid: str, node: str) -> str:
+        """A step's log: the run's requester, the platform team and security (a log can hold
+        what the run's status doesn't: paths, scan findings, the judge's answers)."""
+        run = self.run_of(oid)
+        if user.name != run["requester"] and not user.groups & {ROLE_GROUPS["platform"], ROLE_GROUPS["security"]}:
+            raise HTTPException(403, "a run's logs are its requester's, the platform team's and security's")
+        if self.argo_logs is None:
+            raise HTTPException(503, "the registry reads no logs here (ARGO_SERVER_URL unset)")
+        _, wf = self._workflow(oid)
+        try:
+            text = self.argo_logs.log(self.onboarding_kube.ns, wf, node)
+        except (requests.RequestException, OSError) as e:
+            raise HTTPException(503, f"can't read the log: {e}") from e
+        if text is None:
+            raise HTTPException(404, f"{node} is not one of the run's steps with a log")
+        return text
 
     def _page(self, slug: str | None, what: str) -> dict:
         if not slug or not self.model_pages:
@@ -314,8 +411,22 @@ class Registry:
         if kind == "onboarding":
             if op == "update":
                 raise HTTPException(422, "an onboarding request is fixed once filed: delete it and file another")
-            if after is not None and (errors := onboarding.validate(oid, after)):
+            if after is not None and (errors := onboarding.validate(oid, after)
+                                      or onboarding.unknown(after, self.pipeline()["parameters"])):
                 raise HTTPException(422, {"errors": errors})
+        listed = None                                  # a serving change: the releases it scales, and to what
+        if kind == "serving" and after is not None:
+            if errors := serving.validate(oid, after):
+                raise HTTPException(422, {"errors": errors})
+            if self.serving_kube is None:
+                raise HTTPException(503, "the registry scales no releases here (no serving namespaces configured)")
+            try:
+                errors, scaled = serving.check(self.serving_kube, oid, after)
+            except (requests.RequestException, OSError) as e:
+                raise HTTPException(503, f"can't read the releases in {oid}: {e}") from e
+            if errors:
+                raise HTTPException(422, {"errors": errors})
+            listed = {n: scaled[n] for n in after["replicas"]}  # the others keep what they serve
         pending = c.execute("select id from change_request where kind = %s and object_id = %s and "
                             "state in ('pending_approval', 'approved', 'publishing')", (kind, oid)).fetchone()
         if pending:
@@ -348,13 +459,15 @@ class Registry:
                 rendered = self.renderer.render(records, policy_rev, Path(tmp) / "out", env=wiring)
             except RenderError as e:
                 raise HTTPException(422, {"errors": e.errors}) from e
-            auto = self.auto_impact(policy_rev, rendered, records.get("model") or {}, Path(tmp), models_before)
+            auto = self.auto_impact(policy_rev, rendered, records.get("model") or {}, Path(tmp), models_before,
+                                    *((serving.served(listed, oid, self.serving), {f"{oid}/{n}" for n in listed})
+                                      if listed is not None else ()))
         if auto.get("refusal"):
             raise HTTPException(422, auto["refusal"])
         return change, owner, self.required_approvals(change, user.name), auto
 
     def auto_impact(self, policy_rev: str, rendered: Path, models: dict, tmp: Path,
-                    models_before: dict | None = None) -> dict:
+                    models_before: dict | None = None, serving_of=None, deployments: set[str] | None = None) -> dict:
         """picks.impact of the candidate records against the active bundles. Evidence, so an
         evaluation that fails is reported, not raised; a move onto an unserved model is
         the change's refusal."""
@@ -364,8 +477,8 @@ class Registry:
         try:
             policy = self.store.fetch(self.policy_bundle, policy_rev, tmp / "policy.tar.gz")
             data = self.store.fetch(self.data_bundle, data_rev, tmp / "data.tar.gz")
-            report = picks.impact([policy, data], [policy, rendered], models, self.opa, self.serving,
-                                  models_before)
+            report = picks.impact([policy, data], [policy, rendered], models, self.opa,
+                                  serving_of or self.serving, models_before, deployments)
         except (RuntimeError, OSError) as e:
             log.warning("auto picks: %s", e)
             return {"error": str(e)[-500:]}
@@ -938,6 +1051,14 @@ def create_app(reg: Registry) -> FastAPI:
     def onboarding_run(oid: str, user: User = Depends(current_user)):
         return reg.run_of(oid)
 
+    @app.get("/onboarding/{oid}/run/steps")
+    def onboarding_steps(oid: str, user: User = Depends(current_user)):
+        return reg.run_steps(oid)
+
+    @app.get("/onboarding/{oid}/run/steps/{node}/log")
+    def onboarding_log(oid: str, node: str, user: User = Depends(current_user)):
+        return {"node": node, "log": reg.run_log(user, oid, node)}
+
     @app.get("/onboarding/{oid}/page")
     def onboarding_page(oid: str, user: User = Depends(current_user)):
         return reg.page_of_run(oid)
@@ -949,6 +1070,19 @@ def create_app(reg: Registry) -> FastAPI:
     @app.post("/onboarding/{oid}/release")
     def onboarding_release(oid: str, body: ReleaseIn | None = None, user: User = Depends(current_user)):
         return reg.refile_release(user, oid, body.comment if body else None)
+
+    @app.get("/inbox")
+    def inbox(user: User = Depends(current_user)):
+        return reg.inbox(user)
+
+    @app.get("/serving")
+    def serving_namespaces(user: User = Depends(current_user)):
+        """The namespaces the registry may scale (SERVING_GPUS) and their GPUs."""
+        return serving.budgets() if reg.serving_kube else {}
+
+    @app.get("/serving/{ns}")
+    def serving_live(ns: str, user: User = Depends(current_user)):
+        return reg.serving_live(ns)
 
     @app.post("/onboarding/{oid}/gates/{gate}")
     def onboarding_gate(oid: str, gate: str, body: GateIn, user: User = Depends(current_user)):
@@ -996,7 +1130,10 @@ def _from_env() -> FastAPI:
     return create_app(Registry(db, renderer_from_env(env),
                                Store(s3, env["S3_BUCKET"], env.get("BUNDLE_PREFIX", "")), env["OPA_URL"],
                                kagent_wiring=kagent_wiring_from_env(env), usage_reader=reader,
-                               model_pages=pages))
+                               model_pages=pages, serving_kube=serving.Kube() if serving.budgets(env) else None,
+                               onboarding_kube=(onboarding.Kube(env["ONBOARDING_NAMESPACE"])
+                                                if env.get("ONBOARDING_NAMESPACE") else None),
+                               argo_logs=onboarding.ArgoLogs(env["ARGO_SERVER_URL"]) if env.get("ARGO_SERVER_URL") else None))
 
 
 app = _from_env() if os.environ.get("DATABASE_URL") else None

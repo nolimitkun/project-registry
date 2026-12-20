@@ -574,6 +574,56 @@ mends a hand edit), a row in the publisher's health, and a portal tab.
   runs now. A restore from a snapshot brings
   the requests back but no runs: nothing is submitted again.
 
+  The request form comes from the pinned template: the publisher stores the
+  template's parameters (name, default, description, whether a value is required) with
+  its commit, `GET /onboarding/pipeline` returns them, and the portal asks for the four
+  fields every request states, then lists the rest with their defaults and descriptions
+  (only changed values are sent). A parameter the template doesn't declare is refused at
+  filing (422); before the publisher has read the template, the pipeline's prepare step
+  still is the check. A run's steps (its pods and gate waits: name, phase, times,
+  message) are `GET /onboarding/{id}/run/steps`, for anyone signed in; a step's log,
+  its last 2,000 lines, is `GET /onboarding/{id}/run/steps/{node}/log`, for the
+  requester, the platform team and security only (a log holds what the status doesn't:
+  paths, scan findings, the judge's answers). The registry reads it from the Argo Server
+  (`ARGO_SERVER_URL`, auth mode server, read-only): the pod's while it lives, and once
+  `podGC` has removed it, the copy the workflow archived (`archiveLogs`), which the Argo
+  Server reads with the template's artifact credentials.
+- **Serving** (`registry/serving.py`). A `serving` record per serving namespace
+  (`serving/model-prod`) says how many replicas the KServe releases it lists run:
+  `{"replicas": {"<release>": n}}`. Releases it doesn't list are left alone (the
+  portal shows them as unmanaged); one change can swap the models on a GPU, one release
+  to 0 and another to 1. The platform team proposes and approves it. At filing the
+  registry checks that the namespace is one it may scale (`SERVING_GPUS`, the
+  namespace's GPUs, e.g. `{"model-prod": 1}`), that the releases exist, that every
+  release's replicas after the change (the change's, or the live count for one it
+  doesn't list) times the GPUs its template asks for fit those GPUs, that no
+  onboarding run borrows the namespace's GPU now (a `gpu-handover-<workflow>`
+  ConfigMap, written by the pipeline's free-gpu step, whose restore-gpu would undo the
+  change), and, as for a catalog change, that `auto` keeps picking only served models
+  (`picks.impact`, with the change's replicas for the releases it lists). Once active,
+  the publisher patches each listed release's `spec.replicas`, scale-downs first so a
+  swap never asks for more GPUs than there are, and records the outcome
+  (`serving_apply`: what it set, and the error that stopped it). It does this once per
+  change and never reconciles: the pipeline scales these releases too (deploy-prod,
+  free-gpu, restore-gpu), and the record is a decision, not a controller. A patch that
+  fails before anything changed is tried again next round; one that fails halfway is
+  recorded and left for a new change. `GET /serving` lists the namespaces,
+  `GET /serving/{ns}` their releases (live replicas, GPUs each, what the record asks),
+  the GPUs in use, any run borrowing them and the last change; the portal's Serving tab
+  is its editor, and a succeeded run's "Serve this release" opens it with that release
+  at 1 (and others at 0 if the GPUs need it).
+- **What waits for whom.** `GET /inbox` is computed, not stored: the pending changes
+  the caller may approve (`yours`), the onboarding gates they may decide
+  (`decide_gate`'s rules: a role `gate_approvers` names, not their own request), and
+  their own runs that ended in the last week; `count` (the first two) is the portal's
+  badge. With `NOTIFY_WEBHOOK_URL` set, the publisher also posts one message per event
+  (`registry/notify.py`): a change filed and waiting, a gate waiting, a run ended, a
+  serving change carried out or stopped. The body is Slack's incoming-webhook shape,
+  `{"text": ...}`, with a link into the portal (`PORTAL_URL`). An event is recorded in
+  `notification_sent` once the webhook took it, so a restart doesn't resend it and a
+  webhook that is down gets it later, in order; events older than a day are never sent,
+  so turning the webhook on doesn't replay the backlog.
+
 ### Project resources
 
 A project record's `resources` asks the platform to set up its tools: a Langfuse

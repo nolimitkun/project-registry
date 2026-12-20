@@ -88,6 +88,82 @@ def validate(oid: str, spec: dict | None) -> list[str]:
     return errors
 
 
+LOG_LINES = 2000            # a step's log, as the portal shows it: its last lines
+
+
+def steps(wf: dict) -> list[dict]:
+    """A run's steps as the portal's timeline shows them: its pods and gate waits, in the
+    order they started (id: the node, for its log)."""
+    nodes = ((wf.get("status") or {}).get("nodes") or {}).values()
+    out = [{"id": n["id"], "name": n.get("displayName") or n.get("name"), "template": n.get("templateName"),
+            "type": n["type"], "phase": n.get("phase"), "started_at": n.get("startedAt"),
+            "finished_at": n.get("finishedAt"), "message": n.get("message") or "", "has_log": n["type"] == "Pod"}
+           for n in nodes if n.get("type") in ("Pod", "Suspend")]
+    return sorted(out, key=lambda s: (s["started_at"] or "9", s["name"] or ""))
+
+
+def pod_name(workflow: str, node: dict) -> str:
+    """The pod a node ran in (Argo's v2 pod names: <workflow>-<template>-<the node id's hash>)."""
+    if node.get("name") == workflow:
+        return workflow
+    prefix = f"{workflow}-{node.get('templateName') or ''}"[:253 - 11]
+    return f"{prefix}-{node['id'].rsplit('-', 1)[-1]}"
+
+
+class ArgoLogs:
+    """A step's log from the Argo Server (auth mode server: no token): the live pod's, or
+    once the pod is gone (podGC), the copy the workflow archived (archiveLogs)."""
+
+    def __init__(self, url: str):
+        self.url = url.rstrip("/")
+
+    def log(self, ns: str, wf: dict, node_id: str) -> str | None:
+        """The node's last LOG_LINES lines; None if it isn't one of the workflow's pods."""
+        node = ((wf.get("status") or {}).get("nodes") or {}).get(node_id)
+        if not node or node.get("type") != "Pod":
+            return None
+        name = wf["metadata"]["name"]
+        archived = any(a.get("name") == "main-logs" for a in (node.get("outputs") or {}).get("artifacts") or [])
+        if archived and node.get("phase") in ("Succeeded", "Failed", "Error"):
+            r = requests.get(f"{self.url}/artifact-files/{ns}/workflows/{name}/{node_id}/outputs/main-logs", timeout=20)
+            if r.ok:
+                return tail(r.text)
+            log.warning("archived log of %s/%s: HTTP %s; trying the pod", name, node_id, r.status_code)
+        r = requests.get(f"{self.url}/api/v1/workflows/{ns}/{name}/log", timeout=20, params={
+            "podName": pod_name(name, node), "logOptions.container": "main", "logOptions.tailLines": LOG_LINES})
+        r.raise_for_status()
+        lines = []
+        for raw in r.text.splitlines():                # one {"result": {"content": ...}} per line
+            try:
+                lines.append(json.loads(raw)["result"]["content"])
+            except (ValueError, KeyError, TypeError):
+                continue
+        return tail("\n".join(lines))
+
+
+def tail(text: str, n: int = LOG_LINES) -> str:
+    lines = text.splitlines()
+    return "\n".join(lines[-n:]) + ("\n" if lines else "")
+
+
+def parameters(template: dict) -> list[dict]:
+    """A WorkflowTemplate's parameters as the request form shows them: name, default (None:
+    the request must give it), description."""
+    return [{"name": p["name"], "default": p.get("value"), "required": "value" not in p,
+             "description": p.get("description") or ""}
+            for p in ((template.get("spec") or {}).get("arguments") or {}).get("parameters") or []]
+
+
+def unknown(spec: dict, known: list[dict] | None) -> list[str]:
+    """The request's parameters the template doesn't declare (none if it isn't known yet:
+    the pipeline's prepare step still refuses them)."""
+    if not known:
+        return []
+    names = {p["name"] for p in known}
+    return [f"parameters.{k}: the pipeline has no such parameter" for k in sorted((spec or {}).get("parameters") or {})
+            if k not in names]
+
+
 def workflow_name(oid: str, change_id: int) -> str:
     return f"onboard-{oid}-{change_id}"
 
@@ -231,15 +307,25 @@ class Kube:
         if r.status_code != 409:                      # submitted before (a retry): the same run
             r.raise_for_status()
 
+    def template(self) -> dict | None:
+        """The WorkflowTemplate; None if it isn't there or can't be read."""
+        r = self._call("GET", f"/apis/argoproj.io/v1alpha1/namespaces/{self.ns}/workflowtemplates/{TEMPLATE}")
+        if r.status_code in (403, 404):
+            log.warning("template %s: HTTP %s", TEMPLATE, r.status_code)
+            return None
+        r.raise_for_status()
+        return r.json()
+
     def pipeline_commit(self) -> str | None:
         """The pipeline commit the template was rendered from; None if it doesn't say, or
         isn't there (or can't be read: a run is still submitted, without one)."""
-        r = self._call("GET", f"/apis/argoproj.io/v1alpha1/namespaces/{self.ns}/workflowtemplates/{TEMPLATE}")
-        if r.status_code in (403, 404):
-            log.warning("template %s: HTTP %s, no pipeline commit", TEMPLATE, r.status_code)
-            return None
-        r.raise_for_status()
-        return ((r.json().get("metadata") or {}).get("annotations") or {}).get(COMMIT_ANNOTATION)
+        t = self.template()
+        return (((t or {}).get("metadata") or {}).get("annotations") or {}).get(COMMIT_ANNOTATION)
+
+    def pipeline_parameters(self) -> list[dict] | None:
+        """The template's parameters (parameters(); None if it can't be read)."""
+        t = self.template()
+        return parameters(t) if t else None
 
     def get(self, name: str) -> dict | None:
         r = self._call("GET", self._wf(name))
@@ -287,11 +373,12 @@ def step(db, kube: Kube, file_catalog=None) -> int:
     the runs of deleted requests, and file a successful run's catalog change
     (file_catalog(run, op, name, spec) -> change id). Returns how many things it did."""
     done = 0
-    commit = kube.pipeline_commit()
+    commit, params = kube.pipeline_commit(), kube.pipeline_parameters()
     with db.tx() as c:
-        c.execute("""insert into onboarding_pipeline (template, commit) values (%s, %s)
-                     on conflict (template) do update set commit = excluded.commit, checked_at = now()""",
-                  (TEMPLATE, commit))
+        c.execute("""insert into onboarding_pipeline (template, commit, parameters) values (%s, %s, %s)
+                     on conflict (template) do update set commit = excluded.commit, checked_at = now(),
+                     parameters = coalesce(excluded.parameters, onboarding_pipeline.parameters)""",
+                  (TEMPLATE, commit, Jsonb(params) if params is not None else None))
         requests_ = {r["id"]: r["spec"] for r in c.execute("select id, spec from resource where kind = 'onboarding'")}
         runs = {r["id"]: r for r in c.execute("select * from onboarding_run")}
         created = {r["object_id"]: r for r in c.execute(

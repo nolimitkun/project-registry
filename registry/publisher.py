@@ -30,7 +30,7 @@ from psycopg.types.json import Jsonb
 
 from . import activation, gatewaychart
 from . import resources as resmod
-from . import onboarding
+from . import notify, onboarding, serving
 from . import keys as keysmod
 from . import ocp as ocpmod
 from .health import Health
@@ -417,6 +417,10 @@ def main() -> None:
     grouped_at = 0.0
     # model onboarding runs (onboarding.py), in the pipeline's namespace; unset: none
     kube = onboarding.Kube(env["ONBOARDING_NAMESPACE"]) if env.get("ONBOARDING_NAMESPACE") else None
+    # serving changes (serving.py), in the namespaces SERVING_GPUS names; unset: none
+    serving_kube = serving.Kube() if serving.budgets(env) else None
+    # what waits for whom, as webhook messages (notify.py); unset: the portal's inbox only
+    webhook = env.get("NOTIFY_WEBHOOK_URL")
 
     def file_catalog(run: dict, op: str, name: str, spec: dict) -> int:
         """A successful run's release, filed as a catalog change through the registry's own
@@ -560,6 +564,10 @@ def main() -> None:
         health.run("activation", activate)
         if kube:
             health.run("onboarding", lambda: onboarding.step(db, kube, file_catalog), retry_after=60)
+        if serving_kube:
+            health.run("serving", lambda: serving.step(db, serving_kube), retry_after=60)
+        if webhook:
+            health.run("notify", lambda: notify.step(db, webhook, env.get("PORTAL_URL", "")), retry_after=60)
         if health.run("data", pub.publish_once):
             # what follows from the new bundle goes out now, not after the batch interval
             if charts:
