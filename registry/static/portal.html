@@ -108,10 +108,14 @@ function el(tag, attrs, ...children) {
 }
 const json = (v) => JSON.stringify(v, null, 2);
 const when = (t) => t ? new Date(t).toLocaleString() : "";
-// where a pipeline commit (an onboarding run's, the template's) links to: the pipeline
-// lives in mini-platform-deployment, whose history also holds the commits from before
-// it moved there (when it was the model-onboarding-pipeline repo)
-const PIPELINE_REPO = "https://github.com/nolimitkun/mini-platform-deployment";
+// where a pipeline commit (an onboarding run's, the template's) links to: pins name their
+// repo (<owner>/<repo>@<sha>, since the pipeline moved into mini-platform-deployment); a
+// bare sha is from before the move, in the old repo
+const PIPELINE_OLD_REPO = "nolimitkun/model-onboarding-pipeline";
+const pipelineCommit = (v) => {
+  const m = /^([\w.-]+\/[\w.-]+)@(.+)$/.exec(v);
+  return m ? { repo: m[1], sha: m[2] } : { repo: PIPELINE_OLD_REPO, sha: v };
+};
 
 // --- login: authorization code with PKCE against the realm, tokens in sessionStorage ---
 let config = null;
@@ -922,7 +926,11 @@ async function viewCatalog() {
 // registry runs the pipeline, and its gates are decided here, never by the requester.
 async function viewOnboarding() {
   const [reqs, pipeline] = await Promise.all([api("GET", "/onboarding"), api("GET", "/onboarding/pipeline").catch(() => ({}))]);
-  const commitLink = (sha) => sha ? el("a", { href: `${PIPELINE_REPO}/commit/${sha}`, target: "_blank", rel: "noopener", title: sha }, el("code", {}, sha.slice(0, 10))) : muted("unknown");
+  const commitLink = (v) => {
+    if (!v) return muted("unknown");
+    const { repo, sha } = pipelineCommit(v);
+    return el("a", { href: `https://github.com/${repo}/commit/${encodeURIComponent(sha)}`, target: "_blank", rel: "noopener", title: v }, el("code", {}, sha.slice(0, 10)));
+  };
   const runs = Object.fromEntries(await Promise.all(Object.keys(reqs).map(async (id) =>
     [id, await api("GET", `/onboarding/${encodeURIComponent(id)}/run`).catch(() => null)])));
   const gateRow = (id, gate, state) => {

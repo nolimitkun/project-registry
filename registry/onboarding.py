@@ -39,7 +39,9 @@ log = logging.getLogger("onboarding")
 SA = Path("/var/run/secrets/kubernetes.io/serviceaccount")
 TEMPLATE = "model-onboarding"
 # Set on the WorkflowTemplate by the platform's pin script (mini-platform-deployment
-# scripts/pin-onboarding-pipeline.sh): the pipeline commit it was rendered from.
+# scripts/pin-onboarding-pipeline.sh): the pipeline commit it was rendered from, as
+# <owner>/<repo>@<sha> (a bare sha: a pin from before the pipeline moved into
+# mini-platform-deployment, a commit of the old model-onboarding-pipeline repo).
 COMMIT_ANNOTATION = "onboarding.mini-platform/pipeline-commit"
 APPROVER = "onboarding-approver"
 FINAL = {"Succeeded", "Failed", "Error", "Withdrawn"}
