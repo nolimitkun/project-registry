@@ -569,7 +569,9 @@ mends a hand edit), a row in the publisher's health, and a portal tab.
   (`MODEL_PAGES_BUCKET`), read only (`GET /onboarding/{id}/page`, or by catalog model,
   `GET /models/{id}/page`). Each run records the pipeline commit it ran with: the
   publisher reads the template's `onboarding.mini-platform/pipeline-commit`
-  annotation, which the platform's pin script sets, and puts it on the Workflow and the
+  annotation (`<owner>/<repo>@<sha>`; a bare sha is a pin from before the pipeline moved
+  into mini-platform-deployment, in the old model-onboarding-pipeline repo), which the
+  platform's pin script sets, and puts it on the Workflow and the
   run; `GET /onboarding/pipeline` and the Onboarding tab show the commit the template
   runs now. A restore from a snapshot brings
   the requests back but no runs: nothing is submitted again.
