@@ -108,8 +108,10 @@ function el(tag, attrs, ...children) {
 }
 const json = (v) => JSON.stringify(v, null, 2);
 const when = (t) => t ? new Date(t).toLocaleString() : "";
-// where a pipeline commit (an onboarding run's, the template's) links to
-const PIPELINE_REPO = "https://github.com/nolimitkun/model-onboarding-pipeline";
+// where a pipeline commit (an onboarding run's, the template's) links to: the pipeline
+// lives in mini-platform-deployment, whose history also holds the commits from before
+// it moved there (when it was the model-onboarding-pipeline repo)
+const PIPELINE_REPO = "https://github.com/nolimitkun/mini-platform-deployment";
 
 // --- login: authorization code with PKCE against the realm, tokens in sessionStorage ---
 let config = null;
