@@ -216,7 +216,7 @@ project:
   model-onboarding:
     data_class: internal
     deployments: true
-    description: The model onboarding pipeline (github.com/nolimitkun/model-onboarding-pipeline). It tunes, evaluates and
+    description: The model onboarding pipeline (github.com/nolimitkun/mini-platform-deployment, model-onboarding-pipeline/). It tunes, evaluates and
       smoke-tests each model deployment it makes through the gateway, by the deployment's own path, before the catalog names
       it.
     keys:

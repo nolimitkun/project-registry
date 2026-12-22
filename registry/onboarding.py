@@ -1,7 +1,7 @@
 """Model onboarding through the registry: a request record, the run it starts, its gates.
 
-An `onboarding` record asks for one run of the model onboarding pipeline (nolimitkun/
-model-onboarding-pipeline): its spec is the run's workflow parameters. Once the request
+An `onboarding` record asks for one run of the model onboarding pipeline (model-onboarding-pipeline/ in
+nolimitkun/mini-platform-deployment): its spec is the run's workflow parameters. Once the request
 is approved (portal.rego: the platform team and security), the publisher submits a
 Workflow from the `model-onboarding` WorkflowTemplate, follows it, and records each
 human gate it reaches (`security`, `prod`) in onboarding_run.
